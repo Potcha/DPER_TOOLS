@@ -197,10 +197,19 @@ pub fn analyze_document(path: &Path) -> Result<ReferenceDocument, String> {
             (vector_text, candidates)
         }
     } else {
-        let (text, lines) = ocr_image_with_lines(path)?;
+        let (text, lines) = ocr_drawing_image(path)?;
         let mut dimensions = Vec::new();
         for line in lines {
-            for mut dimension in extract_dimensions(&line.text) {
+            let mut proposals = extract_dimensions(&line.text);
+            if let Some(nominal_mm) = raster_nominal_mm(&line.text) {
+                proposals.push(ReferenceDimension {
+                    id: String::new(), label: format!("{} mm", nominal_mm.to_string().replace('.', ",")),
+                    nominal_mm, tolerance_minus_mm: None, tolerance_plus_mm: None,
+                    source_text: source_text(&line.text), confirmed: false, measurement_id: None,
+                    ocr_page: None, ocr_bbox: None, ocr_confidence: None,
+                });
+            }
+            for mut dimension in proposals {
                 if dimensions.len() >= MAX_REFERENCE_DIMENSIONS { break; }
                 dimension.id = format!("ocr-{}", dimensions.len() + 1);
                 dimension.ocr_page = Some(1);
@@ -315,6 +324,7 @@ pub fn measurement_mm(measurement: &Measurement) -> Option<f64> {
     let pixels = match measurement.kind {
         Tool::Distance if points.len() >= 2 => points[0].dist(points[1]),
         Tool::Polyline if points.len() >= 2 => geometry::polyline_length(&points),
+        Tool::Spline => geometry::spline_length(measurement, true)?,
         Tool::Circle if points.len() >= 2 => {
             let scale_x = measurement.mm_per_pixel_x.or(measurement.mm_per_pixel).unwrap_or(1.0);
             let scale_y = measurement.mm_per_pixel_y.or(measurement.mm_per_pixel).unwrap_or(1.0);
@@ -356,6 +366,112 @@ fn extract_pdf_text(path: &Path) -> Result<String, String> {
         return Err("Le texte du PDF n'a pas pu être extrait.".into());
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub(crate) fn raster_nominal_mm(line: &str) -> Option<f64> {
+    let lower = line.trim().to_ascii_lowercase();
+    let number = if let Some(prefix) = lower.strip_suffix(')') {
+        let (number, unit) = prefix.rsplit_once('(')?;
+        (unit.trim() == "mm").then_some(number)?
+    } else {
+        lower.strip_suffix("mm")?
+    };
+    let number = number.trim().replace(',', ".");
+    if !number.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    number.parse::<f64>().ok().filter(|value| value.is_finite() && *value > 0.0)
+}
+
+pub(crate) fn ocr_drawing_image(path: &Path) -> Result<(String, Vec<OcrTextLine>), String> {
+    let (_, mut lines) = ocr_image_with_lines(path)?;
+    let Ok(source) = image::open(path) else { return Ok(ocr_text_and_lines(lines)); };
+    let Ok(temp) = TemporaryDirectory::new() else { return Ok(ocr_text_and_lines(lines)); };
+    let (width, height) = (source.width(), source.height());
+    let scale = (2300.0 / f64::from(width.max(height))).min(4.0);
+    let scaled_size = |size| ((f64::from(size) * scale).round() as u32).max(1);
+    let expanded = image::imageops::resize(&source.into_luma8(), scaled_size(width), scaled_size(height),
+        image::imageops::FilterType::CatmullRom);
+    let (w, h) = expanded.dimensions();
+    let scan_path = temp.path.join("drawing-ocr.png");
+    for (turn, scan) in [expanded.clone(), image::imageops::rotate90(&expanded), image::imageops::rotate270(&expanded)]
+        .into_iter().enumerate()
+    {
+        if scan.save(&scan_path).is_err() { continue; }
+        let Ok((_, extra)) = ocr_image_with_lines(&scan_path) else { continue; };
+        for mut line in extra {
+            let Some(nominal) = raster_nominal_mm(&line.text) else { continue; };
+            let b = &line.bbox;
+            let right = b.left.saturating_add(b.width);
+            let bottom = b.top.saturating_add(b.height);
+            let (left, top, right, bottom) = match turn {
+                1 => (b.top, h.saturating_sub(right), bottom, h.saturating_sub(b.left)),
+                2 => (w.saturating_sub(bottom), b.left, w.saturating_sub(b.top), right),
+                _ => (b.left, b.top, right, bottom),
+            };
+            let to_source = |pixel, native, scaled| f64::from(pixel) * f64::from(native) / f64::from(scaled);
+            let left = to_source(left, width, w).floor() as u32;
+            let top = to_source(top, height, h).floor() as u32;
+            let right = (to_source(right, width, w).ceil() as u32).min(width);
+            let bottom = (to_source(bottom, height, h).ceil() as u32).min(height);
+            if right <= left || bottom <= top { continue; }
+            let bbox = ReferenceOcrBox { left, top, width: right - left, height: bottom - top,
+                image_width: width, image_height: height };
+            if lines.iter().any(|existing| {
+                raster_nominal_mm(&existing.text) == Some(nominal) && ocr_boxes_overlap(&existing.bbox, &bbox)
+            }) { continue; }
+            line.bbox = bbox;
+            lines.push(line);
+        }
+    }
+    Ok(ocr_text_and_lines(lines))
+}
+
+fn ocr_boxes_overlap(a: &ReferenceOcrBox, b: &ReferenceOcrBox) -> bool {
+    a.left < b.left.saturating_add(b.width) && b.left < a.left.saturating_add(a.width)
+        && a.top < b.top.saturating_add(b.height) && b.top < a.top.saturating_add(a.height)
+}
+
+fn ocr_text_and_lines(lines: Vec<OcrTextLine>) -> (String, Vec<OcrTextLine>) {
+    let text = lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
+    (text, lines)
+}
+
+pub(crate) fn show_raster_ocr_zone(ui: &mut egui::Ui, path: &Path, fingerprint: Option<&str>, bbox: &ReferenceOcrBox) {
+    if bbox.image_width == 0 || bbox.image_height == 0 {
+        ui.weak("Position de la cote indisponible sur le dessin d’origine.");
+        return;
+    }
+    let id = egui::Id::new("reference-raster-ocr-preview");
+    let key = egui::Id::new((path, fingerprint));
+    let cached = ui.ctx().data(|data| data.get_temp::<(egui::Id, egui::TextureHandle)>(id));
+    let texture = if let Some((_, texture)) = cached.filter(|(saved, _)| *saved == key) {
+        texture
+    } else {
+        let page = crate::dper_source::fingerprint_file(path).ok()
+            .filter(|actual| Some(actual.as_str()) == fingerprint)
+            .and_then(|_| image_page(path, 900).ok());
+        let Some(page) = page else {
+            ui.weak("Plan source indisponible ou modifié. Réimportez le dessin pour revoir la cote.");
+            return;
+        };
+        let image = egui::ColorImage::from_rgb([page.width as usize, page.height as usize], &page.rgb);
+        let texture = ui.ctx().load_texture("reference-plan-ocr", image, egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|data| data.insert_temp(id, (key, texture.clone())));
+        texture
+    };
+    let native_size = texture.size_vec2();
+    let scale = (ui.available_width() / native_size.x).min(1.0);
+    let preview = ui.add(egui::Image::new((texture.id(), native_size * scale)));
+    let to_screen = |x: u32, y: u32| egui::pos2(
+        preview.rect.left() + preview.rect.width() * (x as f32 / bbox.image_width as f32).min(1.0),
+        preview.rect.top() + preview.rect.height() * (y as f32 / bbox.image_height as f32).min(1.0),
+    );
+    let zone = egui::Rect::from_min_max(to_screen(bbox.left, bbox.top),
+        to_screen(bbox.left.saturating_add(bbox.width), bbox.top.saturating_add(bbox.height)));
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(preview.rect));
+    painter.rect_filled(zone, 1.0, egui::Color32::from_rgba_unmultiplied(255, 199, 39, 65));
+    painter.rect_stroke(zone, 1.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(164, 92, 0)), egui::StrokeKind::Inside);
 }
 
 pub(crate) fn ocr_image_with_lines(path: &Path) -> Result<(String, Vec<OcrTextLine>), String> {
@@ -409,8 +525,7 @@ pub(crate) fn ocr_image_with_lines(path: &Path) -> Result<(String, Vec<OcrTextLi
         },
         confidence: (count > 0).then_some(confidence / count as f64),
     }).collect::<Vec<_>>();
-    let text = lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
-    Ok((text, lines))
+    Ok(ocr_text_and_lines(lines))
 }
 
 fn render_pdf(path: &Path, max_edge: u32, max_pages: usize) -> Result<Vec<RenderedPage>, String> {
@@ -836,6 +951,16 @@ mod tests {
         assert_eq!(comparison.lower_limit_mm, None);
         assert_eq!(comparison.upper_limit_mm, None);
         assert_eq!(comparison.status, ComparisonStatus::NotEvaluated);
+    }
+
+    #[test]
+    fn llt_pln_001_01_reads_nominal_raster_dimensions_with_explicit_millimetres() {
+        assert_eq!(raster_nominal_mm("43.18 (mm)"), Some(43.18));
+        assert_eq!(raster_nominal_mm("21,082 ( mm )"), Some(21.082));
+        assert_eq!(raster_nominal_mm("6.604 mm"), Some(6.604));
+        for text in ["43.18", "43.18 cm", "43.18 (mm", "43.18 ± 0.1 mm", "LM2596 43.18 (mm)", "0 mm"] {
+            assert_eq!(raster_nominal_mm(text), None, "{text}");
+        }
     }
 
     #[test]

@@ -28,6 +28,7 @@ function Get-DperPayloadPlan {
     $entries = @(
         @{ Source = $BinaryPath; RelativePath = 'dper_measure.exe' },
         @{ Source = (Join-Path $RepoRoot 'assets/demo_calibration_virtuelle.png'); RelativePath = 'assets/demo_calibration_virtuelle.png' },
+        @{ Source = (Join-Path $RepoRoot 'assets/dper_measure.ico'); RelativePath = 'assets/dper_measure.ico' },
         @{ Source = (Join-Path $RepoRoot 'LICENSE'); RelativePath = 'LICENSE.txt' },
         @{ Source = (Join-Path $RepoRoot 'packaging/NOTICE_UTILISATEUR.md'); RelativePath = 'NOTICE_UTILISATEUR.md' }
     )

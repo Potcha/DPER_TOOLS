@@ -286,7 +286,7 @@ fn analyze_source_path(path: &Path) -> Result<DrawingControlPlan, String> {
         let image = image::open(path)
             .map_err(|error| format!("Image du plan illisible : {error}"))?
             .into_luma8();
-        let (mut plan, lines) = match reference::ocr_image_with_lines(path) {
+        let (mut plan, lines) = match reference::ocr_drawing_image(path) {
             Ok((text, lines)) => (from_raster_ocr(name, &text, &lines), lines),
             Err(error) => {
                 let mut plan = empty_text_plan(name, &drawing_unit_context::text_context(""));
@@ -499,10 +499,19 @@ fn localize_ocr_proposals(
         {
             continue;
         }
-        let parsed = parse_text_plan_with_context(&line.text, source_name, context);
+        let interpretation = (method == "ocr")
+            .then(|| reference::raster_nominal_mm(&line.text)).flatten()
+            .map(|nominal| format!("{nominal} mm"));
+        let parsed = parse_text_plan_with_context(interpretation.as_deref().unwrap_or(&line.text), source_name, context);
         for (candidate_index, mut candidate) in parsed.characteristics.into_iter()
             .take(limit - proposals.len()).enumerate()
         {
+            if let Some(interpretation) = interpretation.as_ref().filter(|text| *text != &line.text) {
+                candidate.source.exact_text = line.text.clone();
+                candidate.source.interpretation_text = Some(interpretation.clone());
+                candidate.source.text_start = None;
+                candidate.source.text_end = None;
+            }
             candidate.id = format!("{id_prefix}-p{page}-line-{}-candidate-{}", line_index + 1, candidate_index + 1);
             candidate.source.page = Some(page);
             candidate.source.bbox = Some(bounds.clone());
@@ -1586,6 +1595,28 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("source_fingerprint");
         let restored: DrawingControlPlan = serde_json::from_value(legacy).unwrap();
         assert!(restored.source_fingerprint.is_none());
+    }
+
+    #[test]
+    fn llt_pln_001_01_raster_nominal_keeps_source_text_and_position() {
+        let line = reference::OcrTextLine {
+            text: "21,082 (mm)".into(),
+            bbox: reference::ReferenceOcrBox {
+                left: 64, top: 102, width: 16, height: 137, image_width: 637, image_height: 439,
+            },
+            confidence: Some(92.0),
+        };
+        let plan = from_raster_ocr("LM2596.jpg", &line.text, std::slice::from_ref(&line));
+        assert_eq!(plan.characteristics.len(), 1);
+        let feature = &plan.characteristics[0];
+        assert_eq!(feature.kind, DrawingDimensionKind::Linear);
+        assert_eq!(feature.nominal, Some(21.082));
+        assert_eq!(feature.unit, Some(DrawingUnit::Millimeter));
+        assert!(feature.tolerance.is_none());
+        assert!(!feature.confirmed);
+        assert_eq!(feature.source.exact_text, line.text);
+        assert_eq!(feature.source.page, Some(1));
+        assert_eq!(feature.source.bbox.as_ref().unwrap().height, line.bbox.height);
     }
 
     #[test]

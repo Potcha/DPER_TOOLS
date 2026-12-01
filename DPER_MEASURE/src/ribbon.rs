@@ -150,10 +150,10 @@ pub fn show_with_inserted_control<A: Copy>(
                 break;
             }
             ui.push_id(group.id, |ui| {
-                let response = ui.allocate_ui_with_layout(Vec2::new(width, 104.0),
+                let response = ui.allocate_ui_with_layout(Vec2::new(width, 81.0),
                     egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.set_width(width);
-                        ui.allocate_ui_with_layout(Vec2::new(width, 68.0),
+                        ui.allocate_ui_with_layout(Vec2::new(width, 57.0),
                             egui::Layout::left_to_right(egui::Align::Min), |ui| {
                                 for command in group.commands.iter().take(group.promoted) {
                                     ui.push_id(command.id, |ui| {

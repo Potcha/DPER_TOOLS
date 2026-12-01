@@ -526,7 +526,7 @@ pub fn measurement_svg(session: &Session, rgb: &[u8], width: u32, height: u32) -
         let points = measurement.points.iter().map(|point| format!("{:.3},{:.3}", point.x, point.y))
             .collect::<Vec<_>>().join(" ");
         match measurement.kind {
-            Tool::CircleFit | Tool::Ellipse | Tool::Arc => {
+            Tool::CircleFit | Tool::Ellipse | Tool::Arc | Tool::Spline => {
                 if let Some(curve) = geometry::sampled_curve(measurement.kind, &measurement.points, 128) {
                     let curve = curve.iter().map(|point| format!("{:.3},{:.3}", point.x, point.y)).collect::<Vec<_>>().join(" ");
                     svg.push_str(&format!("<polyline points=\"{curve}\"/>\n"));
@@ -688,6 +688,15 @@ pub fn measurement_dxf(session: &Session, image_height: u32) -> Result<Vec<u8>, 
                         dxf_point(ellipse.center, image_height, scale_x, scale_y),
                         first_axis, second_axis,
                     )?;
+                }
+            }
+            Tool::Spline => {
+                if let Some(mut curve) = geometry::sampled_curve(measurement.kind, &measurement.points, 512) {
+                    let closed = geometry::spline_is_closed(&measurement.points);
+                    if closed { curve.pop(); }
+                    let curve = curve.into_iter().map(|point| dxf_point(point, image_height, scale_x, scale_y))
+                        .collect::<Vec<_>>();
+                    write_polyline(&mut entity, measurement.id, &curve, closed);
                 }
             }
             Tool::Arc if measurement.points.len() >= 3 => {
@@ -953,7 +962,7 @@ pub fn annotated_png(rgb: &[u8], width: u32, height: u32, session: &Session) -> 
                         Point { x: point.x, y: point.y + 3.0 }, color);
                 }
             }
-            Tool::CircleFit | Tool::Ellipse | Tool::Arc => {
+            Tool::CircleFit | Tool::Ellipse | Tool::Arc | Tool::Spline => {
                 if let Some(curve) = geometry::sampled_curve(measurement.kind, &measurement.points, 128) {
                     for pair in curve.windows(2) { draw_line(&mut image, pair[0], pair[1], color); }
                 }
@@ -1030,9 +1039,9 @@ fn draw_construction(image: &mut image::RgbImage, measurement: &Measurement) {
                 Point { x: center.x + radius * angle.cos(), y: center.y + radius * angle.sin() }
             }).collect(), true)
         }
-        Tool::CircleFit | Tool::Ellipse | Tool::Arc => {
+        Tool::CircleFit | Tool::Ellipse | Tool::Arc | Tool::Spline => {
             let Some(curve) = geometry::sampled_curve(measurement.kind, points, 512) else { return; };
-            (curve, measurement.kind != Tool::Arc)
+            (curve, matches!(measurement.kind, Tool::CircleFit | Tool::Ellipse))
         }
         Tool::Rectangle if points.len() >= 2 => {
             let a = points[0];
@@ -1204,6 +1213,7 @@ mod tests {
             annotations: vec![Annotation {
                 id: "annotation-1".into(), text: "Vérifier <le bord>".into(),
                 target: AnnotationTarget::Measurement { measurement_id: 1 },
+                badge_position_native_px: None,
                 created_at_unix_secs: 0,
             }],
             quality_thresholds: Default::default(), quality_assessment: None,

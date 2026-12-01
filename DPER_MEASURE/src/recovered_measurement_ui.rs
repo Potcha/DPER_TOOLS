@@ -192,7 +192,7 @@ impl DperMeasureApp {
                 measurement_graphics::angle_arc(painter,points[0],points[1],points[2]);
                 for point in &points {Self::paint_vertex(painter,*point,color,if selected {3.5} else {2.4});}
             }
-            Tool::CircleFit | Tool::Ellipse | Tool::Arc if !points.is_empty() => {
+            Tool::CircleFit | Tool::Ellipse | Tool::Arc | Tool::Spline if !points.is_empty() => {
                 if let Some(curve) = geometry::sampled_curve(m.kind, &m.points, 96) {
                     let curve = curve.iter().map(|point| Self::point_to_screen(*point, rect, w, h)).collect::<Vec<_>>();
                     for pair in curve.windows(2) {
@@ -330,7 +330,7 @@ impl DperMeasureApp {
                 let length=axis.length();
                 if length>0.001 {points[0]+axis/length*points[0].distance(points[1])} else {points[1]}
             }
-            Tool::CircleFit | Tool::Ellipse | Tool::Arc => geometry::sampled_curve(m.kind,&m.points,96)
+            Tool::CircleFit | Tool::Ellipse | Tool::Arc | Tool::Spline => geometry::sampled_curve(m.kind,&m.points,96)
                 .and_then(|curve|curve.into_iter().map(|p|Self::point_to_screen(p,rect,w,h))
                     .min_by(|a,b|a.distance_sq(card.center()).total_cmp(&b.distance_sq(card.center()))))
                 .unwrap_or_else(||points.last().copied().unwrap_or(rect.center())),

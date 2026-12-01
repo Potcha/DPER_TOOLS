@@ -8,7 +8,8 @@ license = "MIT"
 [dependencies]
 eframe = "0.33"
 egui = "0.33"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
+webbrowser = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "ico"] }
 png = "0.18"
 same-file = "1"
 nokhwa = { version = "0.10.11", features = ["input-native"] }
@@ -22,6 +23,10 @@ axum = "0.8"
 base64 = "0.22"
 rmcp = { version = "3.5.1", features = ["server", "macros", "schemars", "transport-streamable-http-server"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 lto = "thin"

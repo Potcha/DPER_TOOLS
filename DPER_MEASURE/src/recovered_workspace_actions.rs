@@ -1,5 +1,8 @@
 //! Original workspace actions recovered from the pre-sync backup.
 use super::*;
+
+const ANNOTATION_BADGE_SIZE: Vec2 = Vec2::new(30.0, 20.0);
+
 impl DperMeasureApp {
     pub(super) fn record_display_correction_change(&mut self, before: DisplayCorrection, dragging: bool) {
         let after = self.display_correction;
@@ -89,6 +92,110 @@ impl DperMeasureApp {
         }
     }
 
+    pub(super) fn show_resume_stream_dialog(&mut self, ctx: &egui::Context) {
+        let Some((capture_id, revision)) = self.confirm_resume_stream.as_ref() else { return; };
+        if capture_id != &self.capture_id || *revision != self.document_revision {
+            self.confirm_resume_stream = None;
+            self.message = "La capture a changé. Relancez la reprise du flux depuis l’image active.".into();
+            return;
+        }
+        if let Err(error) = self.check_resume_stream() {
+            self.confirm_resume_stream = None;
+            self.message = error;
+            return;
+        }
+        let response = egui::Modal::new(egui::Id::new("resume-stream-confirmation"))
+            .backdrop_color(Color32::from_black_alpha(120))
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(193, 205, 217)))
+                    .corner_radius(9)
+                    .shadow(egui::Shadow {
+                        offset: [0, 10],
+                        blur: 28,
+                        spread: 0,
+                        color: Color32::from_black_alpha(70),
+                    }),
+            )
+            .show(ctx, |ui| {
+                let width = (ctx.content_rect().width() - 32.0).clamp(1.0, 520.0);
+                let ink = Color32::from_rgb(24, 38, 54);
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                let close = egui::Frame::new()
+                    .fill(Color32::from_rgb(241, 245, 249))
+                    .corner_radius(egui::CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 })
+                    .inner_margin(egui::Margin::symmetric(16, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("DPER Measure").size(13.0).strong().color(ink));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_sized(
+                                    [26.0, 24.0],
+                                    egui::Button::new(egui::RichText::new("×").size(19.0).color(ink)),
+                                )
+                                .on_hover_text("Rester sur l’image")
+                                .clicked()
+                            }).inner
+                        }).inner
+                    }).inner;
+
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(20, 22))
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            let (badge, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+                            ui.painter().rect_filled(badge, 8, Color32::from_rgb(255, 240, 204));
+                            ui.painter().text(
+                                badge.center(), Align2::CENTER_CENTER, "!",
+                                egui::FontId::proportional(22.0), Color32::from_rgb(130, 73, 0),
+                            );
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new("Reprendre le flux caméra ?")
+                                    .size(19.0).strong().color(ink));
+                                ui.add_space(7.0);
+                                ui.add(egui::Label::new(egui::RichText::new(
+                                    "Cette capture contient des modifications non enregistrées. Voulez-vous enregistrer l’image et ses mesures avant de reprendre le flux ?",
+                                ).size(14.0).color(Color32::from_rgb(68, 84, 101))).wrap());
+                            });
+                        });
+                    });
+
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(241, 245, 249))
+                    .corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: 9, se: 9 })
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                            |ui| {
+                                use crate::ui_widgets::{compact_button, Tone};
+
+                                let size = egui::vec2(0.0, 36.0);
+                                let cancel = compact_button(ui, "Rester sur l’image", None, Tone::Secondary, size).clicked();
+                                let discard = compact_button(ui, "Reprendre sans enregistrer", None, Tone::Danger, size)
+                                    .on_hover_text("Les mesures et annotations non enregistrées de cette capture seront perdues.")
+                                    .clicked();
+                                let save = compact_button(ui, "Enregistrer et reprendre…", None, Tone::Primary, size).clicked();
+                                (save, discard, close || cancel)
+                            },
+                        ).inner
+                    }).inner
+            });
+        let (save, discard, cancel) = response.inner;
+        if save || discard || cancel || response.should_close() {
+            self.confirm_resume_stream = None;
+        }
+        let resume = discard || (save && self.save_project_with_result());
+        if resume {
+            if let Err(error) = self.resume_stream(discard) { self.message = error; }
+        }
+    }
+
     pub(super) fn unload_current_image(&mut self) {
         self.part_identity = None;
         self.part_editor = None;
@@ -137,6 +244,7 @@ impl DperMeasureApp {
         // flag must not block opening another project after the image is closed.
         self.session_saved = true;
         self.confirm_close_image = false;
+        self.confirm_resume_stream = None;
         self.message = "Image fermée dans DPER_MEASURE. Le fichier source sur le disque n'a pas été supprimé.".into();
     }
 
@@ -213,7 +321,7 @@ impl DperMeasureApp {
             self.message = "Terminez ou annulez le tracé en cours avant d'enregistrer le projet.".into();
             return false;
         }
-        let Some(mut project_path) = rfd::FileDialog::new()
+        let Some(mut project_path) = self.document_file_dialog()
             .set_file_name("inspection.dperproj")
             .add_filter("Projet DPER_MEASURE", &["dperproj"])
             .save_file() else { return false; };
@@ -356,40 +464,57 @@ impl DperMeasureApp {
             let target = Self::point_to_screen(anchor, image_rect, w, h);
             if !image_rect.contains(target) { continue; }
 
-            let badge_size = Vec2::new(30.0, 20.0);
-            let mut badge = None;
+            let manual_position = self.annotation_badge_drag.as_ref()
+                .filter(|drag| drag.id == annotation.id && drag.capture_id == self.capture_id)
+                .and_then(|drag| drag.preview)
+                .or(annotation.badge_position_native_px);
+            let badge = manual_position.filter(|point| point.x.is_finite() && point.y.is_finite())
+                .map(|point| {
+                    let center = Self::annotation_badge_center(Self::point_to_screen(point, image_rect, w, h), image_rect);
+                    Rect::from_center_size(center, ANNOTATION_BADGE_SIZE)
+                });
+            if let Some(rect) = badge {
+                occupied.push(rect.expand(3.0));
+            }
+            visuals.push(AnnotationVisual { id: annotation.id.clone(), index, target, badge });
+        }
+        for visual in visuals.iter_mut().filter(|visual| visual.badge.is_none()) {
             'rings: for radius in [16.0_f32, 26.0, 38.0, 52.0, 68.0, 88.0] {
                 for direction in 0..16 {
                     let angle = direction as f32 * std::f32::consts::TAU / 16.0;
-                    let center = target + Vec2::new(angle.cos(), angle.sin()) * radius;
-                    let candidate = Rect::from_center_size(center, badge_size);
+                    let center = visual.target + Vec2::new(angle.cos(), angle.sin()) * radius;
+                    let candidate = Rect::from_center_size(center, ANNOTATION_BADGE_SIZE);
                     if candidate.left() < image_rect.left() || candidate.right() > image_rect.right()
                         || candidate.top() < image_rect.top() || candidate.bottom() > image_rect.bottom()
                         || occupied.iter().any(|rect| rect.intersects(candidate))
                     {
                         continue;
                     }
-                    badge = Some(candidate);
+                    visual.badge = Some(candidate);
+                    occupied.push(candidate.expand(3.0));
                     break 'rings;
                 }
             }
 
-            if let Some(badge_rect) = badge { occupied.push(badge_rect.expand(3.0)); }
-            visuals.push(AnnotationVisual { id: annotation.id.clone(), index, target, badge });
         }
         visuals
     }
 
+    pub(super) fn annotation_badge_center(center: Pos2, image: Rect) -> Pos2 {
+        let bounds = image.shrink2(0.5 * ANNOTATION_BADGE_SIZE.min(image.size()));
+        center.clamp(bounds.min, bounds.max)
+    }
+
     pub(super) fn annotation_at(&self, pointer: Pos2, rect: Rect, image_w: f32, image_h: f32,
-                     painter: &egui::Painter) -> Option<String> {
-        self.annotation_visuals(painter, rect, image_w, image_h).into_iter().rev()
-            .find(|visual| {
-                visual.badge.is_some_and(|badge|badge.contains(pointer))
-                    || visual.target.distance(pointer)<=10.0
+                     painter: &egui::Painter) -> Option<AnnotationVisual> {
+        let mut visuals = self.annotation_visuals(painter, rect, image_w, image_h);
+        let index = visuals.iter().rposition(|visual| visual.badge.is_some_and(|badge| badge.contains(pointer)))
+            .or_else(|| visuals.iter().rposition(|visual| {
+                visual.target.distance(pointer)<=10.0
                     || visual.badge.is_some_and(|badge|
                         Self::distance_to_segment(pointer,visual.target,badge.center())<=6.0)
-            })
-            .map(|visual|visual.id)
+            }))?;
+        Some(visuals.swap_remove(index))
     }
 
     pub(super) fn distance_to_segment(point: Pos2, first: Pos2, second: Pos2) -> f32 {

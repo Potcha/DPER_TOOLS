@@ -218,11 +218,13 @@ impl Dialog {
         dialog
     }
 
-    pub fn choose_folder(&mut self, ctx: &egui::Context, current: Option<CurrentImage>) {
-        let Some(folder) = rfd::FileDialog::new().set_directory(&self.folder).pick_folder() else { return; };
+    pub fn choose_folder(&mut self, ctx: &egui::Context, current: Option<CurrentImage>) -> Result<(), String> {
+        let Some(folder) = rfd::FileDialog::new().set_directory(&self.folder).pick_folder() else { return Ok(()); };
+        crate::part_identity::validate_document_folder(&folder)?;
         self.folder = folder;
         self.load_preferences();
         self.scan(ctx, current);
+        Ok(())
     }
 
     pub fn refresh(&mut self, ctx: &egui::Context, current: Option<CurrentImage>) {
@@ -1103,6 +1105,23 @@ fn format_timestamp(time: SystemTime) -> String {
 mod tests {
     use super::*;
     use crate::geometry::{Measurement, Point, Tool};
+
+    #[test]
+    fn internal_catalog_cannot_be_used_for_folder_exports() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(".dper-measure-parts").join("lot");
+        fs::create_dir_all(&folder).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = crate::DperMeasureApp::new_with_services(ctx.clone(), false);
+        app.export_dialog = Some(Dialog::new(&ctx, folder.clone(), None));
+        for format in [crate::FolderExportFormat::Pdf, crate::FolderExportFormat::PowerPoint,
+            crate::FolderExportFormat::BatchCsv, crate::FolderExportFormat::BatchXlsx] {
+            app.export_folder_report(format);
+            assert!(app.message.contains("réservé au registre"));
+        }
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+        assert!(crate::part_identity::validate_document_folder(root.path()).is_ok());
+    }
 
     #[test]
     fn frozen_folder_pdf_source_is_checked_before_exports_without_mutating_rows() {

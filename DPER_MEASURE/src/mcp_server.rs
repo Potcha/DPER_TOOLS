@@ -808,6 +808,7 @@ impl MeasurementView {
         let kind = match measurement.kind {
             crate::geometry::Tool::Distance => "distance",
             crate::geometry::Tool::Polyline => "polyline",
+            crate::geometry::Tool::Spline => "spline",
             crate::geometry::Tool::Angle => "angle",
             crate::geometry::Tool::Circle => "circle",
             crate::geometry::Tool::Rectangle => "rectangle",
@@ -860,6 +861,8 @@ fn measurement_components(measurement: &Measurement) -> Vec<MeasurementComponent
     match measurement.kind {
         Tool::Distance if points.len() >= 2 => vec![component("distance", points[0].dist(points[1]), length_unit)],
         Tool::Polyline if points.len() >= 2 => vec![component("length", polyline_length(points), length_unit)],
+        Tool::Spline => crate::geometry::spline_length(measurement, calibrated)
+            .map(|length| vec![component("length", length, length_unit)]).unwrap_or_default(),
         Tool::Angle if points.len() >= 3 => angle_deg(points[0], points[1], points[2])
             .map(|value| vec![component("angle", value, "°")]).unwrap_or_default(),
         Tool::Circle if points.len() >= 2 => vec![component("diameter", points[0].dist(points[1]) * 2.0, length_unit)],
@@ -962,7 +965,7 @@ pub struct MeasurementInput {
     /// Existing construction/measurement parents; does not validate the child.
     #[serde(default)]
     pub source_measurement_ids: Vec<u64>,
-    /// One of: distance, polyline, angle, circle, rectangle, polygon, point_line_distance, parallel_distance, circle_fit, ellipse, arc, coordinate, object_count.
+    /// One of: distance, polyline, spline, angle, circle, rectangle, polygon, point_line_distance, parallel_distance, circle_fit, ellipse, arc, coordinate, object_count.
     /// Circle is center then edge; rectangle is opposite corners; point_line_distance is point then two line points;
     /// parallel_distance is two points per line; circle_fit is three or more contour points; ellipse is center plus two conjugate-axis endpoints; arc is start, through-point, end; object_count uses one point per manually counted object.
     pub kind: String,
@@ -1099,7 +1102,7 @@ pub struct SelectMeasurementArgs {
 pub struct SetWorkspaceArgs {
     /// Named optical configuration used to match a saved calibration.
     pub optical_setup: Option<String>,
-    /// distance, polyline, angle, circle, rectangle, polygon, point_line_distance, parallel_distance, circle_fit, ellipse, arc, coordinate, object_count, or select.
+    /// distance, polyline, spline, angle, circle, rectangle, polygon, point_line_distance, parallel_distance, circle_fit, ellipse, arc, coordinate, object_count, or select.
     pub measurement_tool: Option<String>,
     pub show_grid: Option<bool>,
     pub show_center_guides: Option<bool>,

@@ -107,6 +107,8 @@ pub struct Settings {
     pub calibrations: Vec<Calibration>,
     #[serde(default)]
     pub protocols: Vec<MeasurementProtocol>,
+    #[serde(default)]
+    pub default_document_directory: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

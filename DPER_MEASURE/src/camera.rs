@@ -1,4 +1,4 @@
-//! Couche UVC : capture dans un thread dédié ; tampon borné pour éviter la latence cumulée.
+//! Capture des sources vidéo dans un thread dédié, avec un tampon borné.
 use nokhwa::{pixel_format::RgbFormat, utils::{CameraControl, CameraFormat, CameraIndex,
     ControlValueDescription, ControlValueSetter, KnownCameraControl, KnownCameraControlFlag,
     RequestedFormat, RequestedFormatType}, Camera};
@@ -23,11 +23,100 @@ pub struct Frame {
     pub captured_at: std::time::SystemTime,
     pub received_at: std::time::Instant,
 }
+
+pub(super) struct StillPhoto {
+    pub(super) jpeg: Vec<u8>,
+    pub(super) image: image::RgbImage,
+}
+
+pub(super) type StillPhotoResult = Result<StillPhoto, String>;
+pub(super) type StillPhotoReply = std::sync::mpsc::Sender<StillPhotoResult>;
+
 #[derive(Clone)]
 pub struct CameraMode {
     pub format: CameraFormat,
     pub label: String,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CameraInput {
+    Native(CameraIndex),
+    AndroidUsb(String),
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    LumixUsb,
+}
+
+pub(super) const ANDROID_USB_ID_PREFIX: &str = "adb-usb:";
+pub(super) const LUMIX_USB_ID_PREFIX: &str = "lumix-usb:";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceKind {
+    Microscope,
+    Smartphone,
+    Camera,
+    Webcam,
+}
+
+impl SourceKind {
+    pub(super) const OPTIONS: [Self; 4] = [Self::Microscope, Self::Smartphone, Self::Camera, Self::Webcam];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Microscope => "Microscope",
+            Self::Smartphone => "Smartphone",
+            Self::Camera => "Caméra / HDMI",
+            Self::Webcam => "Webcam",
+        }
+    }
+
+    pub(super) fn connection_help(self) -> &'static str {
+        match self {
+            Self::Microscope => "Branchez le microscope USB, puis cliquez sur Actualiser.",
+            Self::Smartphone => "Branchez le téléphone, déverrouillez-le, autorisez le débogage USB, puis cliquez sur Actualiser et sélectionnez Smartphone Android (USB).",
+            Self::Camera => "Pour le Lumix en USB, sélectionnez PC (Tether) sur le boîtier et fermez LUMIX Tether. Pour une caméra HDMI, connectez le boîtier de capture. Cliquez ensuite sur Actualiser.",
+            Self::Webcam => "Sélectionnez la webcam intégrée ou branchez la webcam USB, puis cliquez sur Actualiser.",
+        }
+    }
+
+    pub(super) fn suggest(name: &str, device_id: &str) -> Option<Self> {
+        let name = name.to_lowercase();
+        let matches = |words: &[&str]| words.iter().any(|word| name.contains(*word));
+        if matches(&["microscope"]) {
+            Some(Self::Microscope)
+        } else if matches(&["xiaomi", "redmi", "samsung galaxy", "pixel", "iphone", "droidcam", "windows virtual camera"])
+            || device_id.starts_with(ANDROID_USB_ID_PREFIX) {
+            Some(Self::Smartphone)
+        } else if matches(&["hdmi", "capture", "cam link", "lumix", "usb video"]) {
+            Some(Self::Camera)
+        } else if matches(&["webcam", "integrated camera", "logitech"])
+            || device_id.to_ascii_lowercase().contains("vid_046d")
+        {
+            Some(Self::Webcam)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn camera_source_suggestions_cover_the_four_categories_and_allow_unknown_devices() {
+    use SourceKind::{Camera, Microscope, Smartphone, Webcam};
+
+    for (name, id, expected) in [
+        ("Digital Microscope", "", Some(Microscope)),
+        ("Xiaomi 13T (Windows Virtual Camera)", "", Some(Smartphone)),
+        ("Xiaomi 13T (USB Webcam)", "", Some(Smartphone)),
+        ("Smartphone Android (USB)", "adb-usb:1234", Some(Smartphone)),
+        ("HDMI Video Capture", "", Some(Camera)),
+        ("Logitech Webcam C930e", "", Some(Webcam)),
+        ("PC Camera", "usb#vid_046d", Some(Webcam)),
+        ("Generic Imaging Device", "", None),
+    ] {
+        assert!(SourceKind::suggest(name, id) == expected, "unexpected source suggestion for {name}");
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum CameraControlValue {
     Integer { value: i64, range: Option<(i64, i64)>, step: i64 },
@@ -57,15 +146,51 @@ pub struct CameraTask {
     pub receiver: Receiver<CameraMessage>,
     latest_frame: Arc<Mutex<Option<Frame>>>,
     commands: SyncSender<CameraCommand>,
+    still_photos: Option<SyncSender<StillPhotoReply>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    wait_for_usb_cleanup: bool,
 }
-enum CameraCommand { SetControl(KnownCameraControl, ControlValueSetter) }
+pub(super) enum CameraCommand {
+    SetControl(KnownCameraControl, ControlValueSetter),
+    Autofocus(std::sync::mpsc::Sender<Result<(), String>>),
+    AndroidZoom(u8),
+}
 impl Drop for CameraTask {
-    fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); }
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if self.wait_for_usb_cleanup {
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
 }
 
 impl CameraTask {
+    pub(super) fn request_android_zoom(&self, step: u8) -> Result<(), String> {
+        self.commands.try_send(CameraCommand::AndroidZoom(step))
+            .map_err(|error| format!("Commande zoom non transmise : {error}"))
+    }
+
+    pub(super) fn request_autofocus(&self) -> Result<Receiver<Result<(), String>>, String> {
+        let (reply, result) = std::sync::mpsc::channel();
+        self.commands.try_send(CameraCommand::Autofocus(reply))
+            .map_err(|error| format!("Commande autofocus non transmise : {error}"))?;
+        Ok(result)
+    }
+
+    pub(super) fn supports_still_photo(&self) -> bool {
+        self.still_photos.is_some()
+    }
+
+    pub(super) fn request_still_photo(&self) -> Result<Receiver<StillPhotoResult>, String> {
+        let requests = self.still_photos.as_ref().ok_or("La caméra active ne permet pas cette prise de vue.")?;
+        let (reply, result) = std::sync::mpsc::channel();
+        requests.try_send(reply).map_err(|error| format!("Déclenchement photo non transmis : {error}"))?;
+        Ok(result)
+    }
+
     /// Takes the newest decoded frame. The camera thread replaces stale pending frames.
     pub fn take_latest_frame(&self) -> Option<Frame> {
         self.latest_frame.lock().ok()?.take()
@@ -92,11 +217,23 @@ pub(super) fn control_is_writable(settings: &[CameraControlSetting], id: KnownCa
     settings.iter().any(|setting| setting.id == id && setting.active && setting.writable)
 }
 
-pub fn devices() -> Vec<(CameraIndex, String, String)> {
-    let Some(api) = nokhwa::native_api_backend() else { return Vec::new(); };
-    nokhwa::query(api).map(|devs| devs.into_iter().map(|d| {
-        (d.index().clone(), d.human_name(), d.misc().trim().to_owned())
-    }).collect()).unwrap_or_default()
+pub(super) fn devices() -> Vec<(CameraInput, String, String)> {
+    let native = nokhwa::native_api_backend()
+        .and_then(|api| nokhwa::query(api).ok())
+        .unwrap_or_default();
+    let mut devices = Vec::new();
+    if let Some(serial) = super::android_usb::connected_serial() {
+        let id = format!("{ANDROID_USB_ID_PREFIX}{serial}");
+        devices.push((CameraInput::AndroidUsb(serial), "Smartphone Android (USB)".into(), id));
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    devices.extend(super::lumix_usb::devices().into_iter().map(|(model, id)| {
+        (CameraInput::LumixUsb, format!("Lumix {model} (USB)"), id)
+    }));
+    devices.extend(native.into_iter().map(|device| {
+        (CameraInput::Native(device.index().clone()), device.human_name(), device.misc().trim().to_owned())
+    }));
+    devices
 }
 
 pub(super) fn select_format(formats: &[CameraFormat], requested: Option<CameraFormat>) -> Result<CameraFormat, String> {
@@ -107,20 +244,64 @@ pub(super) fn select_format(formats: &[CameraFormat], requested: Option<CameraFo
     }
 }
 
+fn resolution_priority(format: &CameraFormat) -> u8 {
+    match (format.width(), format.height(), format.frame_rate()) {
+        (3840, 2160, _) => 0,
+        (1920, 1080, 30) => 1,
+        _ => 2,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_resolution_prefers_native_4k_and_preserves_explicit_choice() {
+    use nokhwa::utils::FrameFormat;
+
+    let hd = CameraFormat::new_from(1280, 720, FrameFormat::NV12, 30);
+    let full_hd = CameraFormat::new_from(1920, 1080, FrameFormat::NV12, 30);
+    let uhd = CameraFormat::new_from(3840, 2160, FrameFormat::NV12, 30);
+    let mut formats = [hd, full_hd, uhd];
+    formats.sort_by_key(resolution_priority);
+
+    assert_eq!(select_format(&formats, None), Ok(uhd));
+    assert_eq!(select_format(&formats[1..], None), Ok(full_hd));
+    assert_eq!(select_format(&[hd], None), Ok(hd));
+    assert_eq!(select_format(&formats, Some(hd)), Ok(hd));
+    assert!(select_format(&[hd], Some(uhd)).is_err());
+}
+
 #[cfg(test)]
 pub(super) fn simulated_open() -> (CameraTask, std::sync::mpsc::Sender<CameraMessage>) {
     let (messages, receiver) = std::sync::mpsc::channel();
     let (commands, _) = sync_channel(1);
     let task = CameraTask {
-        receiver, latest_frame: Arc::new(Mutex::new(None)), commands,
-        stop: Arc::new(AtomicBool::new(false)), worker: None,
+        receiver, latest_frame: Arc::new(Mutex::new(None)), commands, still_photos: None,
+        stop: Arc::new(AtomicBool::new(false)), worker: None, wait_for_usb_cleanup: false,
     };
     (task, messages)
 }
 
-pub fn start(index: CameraIndex, device_id: String, requested_mode: Option<CameraFormat>, mut previous: Option<CameraTask>) -> CameraTask {
+#[cfg(test)]
+pub(super) fn simulated_lumix() -> (CameraTask, Receiver<StillPhotoReply>) {
+    let (mut task, _) = simulated_open();
+    let (sender, receiver) = sync_channel(1);
+    task.still_photos = Some(sender);
+    (task, receiver)
+}
+
+pub(super) fn start(input: CameraInput, device_id: String, requested_mode: Option<CameraFormat>, mut previous: Option<CameraTask>) -> CameraTask {
+    let wait_for_usb_cleanup = matches!(&input, CameraInput::AndroidUsb(_));
     let (tx, rx) = std::sync::mpsc::channel::<CameraMessage>();
     let (command_tx, command_rx) = sync_channel::<CameraCommand>(16);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let (still_photos, photo_requests) = if matches!(&input, CameraInput::LumixUsb) {
+        let (sender, receiver) = sync_channel::<StillPhotoReply>(1);
+        (Some(sender), Some(receiver))
+    } else {
+        (None, None)
+    };
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let still_photos = None;
     let stop = Arc::new(AtomicBool::new(false));
     let signal = stop.clone();
     let latest_frame = Arc::new(Mutex::new(None));
@@ -131,6 +312,42 @@ pub fn start(index: CameraIndex, device_id: String, requested_mode: Option<Camer
             if let Some(worker) = previous.worker.take() { let _ = worker.join(); }
         }
         if signal.load(Ordering::Relaxed) { return; }
+        let publish = |frame: Frame, first: bool| {
+            let format = first.then(|| CameraFormat::new_from(frame.width, frame.height,
+                nokhwa::utils::FrameFormat::RAWRGB, frame.frame_rate));
+            publish_latest_frame(&frame_slot, frame);
+            if let Some(format) = format {
+                let _ = tx.send(CameraMessage::Opened { format, modes: Vec::new() });
+            }
+        };
+        let result = match input {
+            CameraInput::Native(index) => {
+                capture_native(index, device_id, requested_mode, &signal, command_rx, &frame_slot, &tx);
+                return;
+            }
+            CameraInput::AndroidUsb(serial) => super::android_usb::capture(&serial, &signal, publish, &command_rx, &tx),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            CameraInput::LumixUsb => super::lumix_usb::capture(&device_id, &signal, publish,
+                photo_requests.as_ref().expect("Lumix photo channel"), &command_rx),
+        };
+        if let Err(error) = result {
+            if !signal.load(Ordering::Relaxed) {
+                let _ = tx.send(CameraMessage::Error(error));
+            }
+        }
+    });
+    CameraTask { receiver: rx, latest_frame, commands: command_tx, still_photos, stop, worker: Some(worker), wait_for_usb_cleanup }
+}
+
+fn capture_native(
+    index: CameraIndex,
+    device_id: String,
+    requested_mode: Option<CameraFormat>,
+    signal: &AtomicBool,
+    command_rx: Receiver<CameraCommand>,
+    frame_slot: &Mutex<Option<Frame>>,
+    tx: &std::sync::mpsc::Sender<CameraMessage>,
+) {
         let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
         let Some(backend) = nokhwa::native_api_backend() else {
             let _ = tx.send(CameraMessage::Error("Aucun pilote caméra natif disponible.".into()));
@@ -156,11 +373,8 @@ pub fn start(index: CameraIndex, device_id: String, requested_mode: Option<Camer
             } else {
                 2_u8
             };
-            let preferred_mode = !(format.width() == 1920
-                && format.height() == 1080
-                && format.frame_rate() == 30);
             let pixels = u64::from(format.width()) * u64::from(format.height());
-            (preferred_mode, transport_priority,
+            (resolution_priority(format), transport_priority,
                 std::cmp::Reverse(pixels), std::cmp::Reverse(format.frame_rate()))
         });
         let modes = formats.iter().copied().map(|format| CameraMode {
@@ -192,10 +406,15 @@ pub fn start(index: CameraIndex, device_id: String, requested_mode: Option<Camer
         let mut opening = Some((modes, controls));
         let mut previous_timestamp = None;
         let mut frame_intervals = Vec::with_capacity(5);
-        let frame_rate = selected.frame_rate();
+        let nominal_frame_rate = selected.frame_rate();
+        let mut frame_rate = nominal_frame_rate;
         while !signal.load(Ordering::Relaxed) {
             while let Ok(command) = command_rx.try_recv() {
                 match command {
+                    CameraCommand::AndroidZoom(_) => {}
+                    CameraCommand::Autofocus(reply) => {
+                        let _ = reply.send(Err("Le pilote ne fournit pas de déclenchement autofocus ponctuel.".into()));
+                    }
                     CameraCommand::SetControl(id, value) => {
                         let settings = camera.camera_controls().unwrap_or_default().iter()
                             .map(camera_control_setting).collect::<Vec<_>>();
@@ -243,14 +462,15 @@ pub fn start(index: CameraIndex, device_id: String, requested_mode: Option<Camer
                         }
                         if frame_intervals.len() < 5 { continue; }
                         let observed = median_frame_rate(&mut frame_intervals);
-                        if (observed - f64::from(frame_rate)).abs() > 0.05 * f64::from(frame_rate) {
-                            let _ = tx.send(CameraMessage::Error(format!(
-                                "Cadence mesurée {observed:.1} i/s différente des {frame_rate} i/s demandées."
-                            )));
-                            break;
+                        match startup_frame_rate(nominal_frame_rate, observed, requested_mode.is_some()) {
+                            Ok(rate) => frame_rate = rate,
+                            Err(error) => {
+                                let _ = tx.send(CameraMessage::Error(error));
+                                break;
+                            }
                         }
                     }
-                    publish_latest_frame(&frame_slot, Frame {
+                    publish_latest_frame(frame_slot, Frame {
                         width, height, frame_rate, rgb: img.into_raw(), captured_at, received_at,
                     });
                     if let Some((modes, controls)) = opening.take() {
@@ -265,8 +485,6 @@ pub fn start(index: CameraIndex, device_id: String, requested_mode: Option<Camer
             }
         }
         let _ = camera.stop_stream();
-    });
-    CameraTask { receiver: rx, latest_frame, commands: command_tx, stop, worker: Some(worker) }
 }
 
 fn matches_open_format(expected: CameraFormat, reported: CameraFormat, media_foundation: bool) -> bool {
@@ -280,6 +498,26 @@ fn matches_open_format(expected: CameraFormat, reported: CameraFormat, media_fou
 fn median_frame_rate(intervals: &mut [std::time::Duration]) -> f64 {
     intervals.sort_unstable();
     1.0 / intervals[intervals.len() / 2].as_secs_f64()
+}
+
+fn startup_frame_rate(nominal: u32, observed: f64, explicit_mode: bool) -> Result<u32, String> {
+    let tolerance = if explicit_mode { 0.05 } else { 0.10 };
+    if (observed - f64::from(nominal)).abs() <= tolerance * f64::from(nominal) {
+        Ok(nominal)
+    } else if explicit_mode {
+        Err(format!("Cadence mesurée {observed:.1} i/s différente des {nominal} i/s demandées."))
+    } else {
+        Ok(observed.round().max(1.0) as u32)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_mode_accepts_startup_cadence_variation() {
+    assert_eq!(startup_frame_rate(30, 31.6, false), Ok(30));
+    assert_eq!(startup_frame_rate(30, 7.8, false), Ok(8));
+    assert_eq!(startup_frame_rate(30, 29.97, true), Ok(30));
+    assert!(startup_frame_rate(30, 7.8, true).is_err());
 }
 
 #[cfg(test)]
@@ -335,7 +573,7 @@ fn camera_control_setting(control: &CameraControl) -> CameraControlSetting {
     }
 }
 
-enum RecorderMessage { Frame(Vec<u8>, u64), Stop }
+enum RecorderMessage { Frame(Vec<u8>, u64, std::time::Instant), Stop }
 
 pub(super) fn unix_ms(at: std::time::SystemTime) -> u64 {
     at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()
@@ -379,12 +617,33 @@ impl VideoRecorder {
         };
         let (sender, receiver) = sync_channel::<RecorderMessage>(2);
         let dropped_frames = Arc::new(AtomicU64::new(0));
+        let dropped_by_writer = dropped_frames.clone();
         let worker = thread::spawn(move || {
             let mut timestamps = Vec::new();
+            let mut first_frame = None;
+            let mut previous_frame: Option<(Vec<u8>, u64)> = None;
             while let Ok(message) = receiver.recv() {
                 match message {
-                    RecorderMessage::Frame(rgb, timestamp) => {
-                        if let Err(error) = stdin.write_all(&rgb) {
+                    RecorderMessage::Frame(rgb, timestamp, received_at) => {
+                        let origin = *first_frame.get_or_insert(received_at);
+                        let elapsed = received_at.saturating_duration_since(origin);
+                        let slot = (elapsed.as_secs_f64() * f64::from(frame_rate)).round() as usize;
+                        if slot < timestamps.len() {
+                            dropped_by_writer.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        // Rawvideo has no timestamps. Hold the previous image across any missed
+                        // slots so FFmpeg's fixed frame rate preserves the acquisition speed.
+                        let write = (|| {
+                            if let Some((previous_rgb, previous_time)) = previous_frame.as_ref() {
+                                while timestamps.len() < slot {
+                                    stdin.write_all(previous_rgb)?;
+                                    timestamps.push(*previous_time);
+                                }
+                            }
+                            stdin.write_all(&rgb)
+                        })();
+                        if let Err(error) = write {
                             drop(stdin);
                             let _ = child.kill();
                             let stderr = child.wait_with_output().ok()
@@ -395,6 +654,7 @@ impl VideoRecorder {
                             } else { format!("Écriture vidéo impossible : {error} · {stderr}") });
                         }
                         timestamps.push(timestamp);
+                        previous_frame = Some((rgb, timestamp));
                     }
                     RecorderMessage::Stop => break,
                 }
@@ -414,7 +674,7 @@ impl VideoRecorder {
     /// Return true when the frame entered the bounded queue; full queues drop new frames.
     pub fn submit_frame(&self, frame: &Frame) -> bool {
         if frame.rgb.len() != self.expected_rgb_len { return false; }
-        match self.sender.try_send(RecorderMessage::Frame(frame.rgb.clone(), unix_ms(frame.captured_at))) {
+        match self.sender.try_send(RecorderMessage::Frame(frame.rgb.clone(), unix_ms(frame.captured_at), frame.received_at)) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
                 self.dropped_frames.fetch_add(1, Ordering::Relaxed);

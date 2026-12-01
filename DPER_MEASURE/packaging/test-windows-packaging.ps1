@@ -41,6 +41,7 @@ example = "9.8.7"
 'fixture lock' | Set-Content -LiteralPath (Join-Path $fixture 'Cargo.lock')
 'synthetic license' | Set-Content -LiteralPath (Join-Path $fixture 'LICENSE')
 'synthetic image, never used as an actual PNG' | Set-Content -LiteralPath (Join-Path $fixture 'assets/demo_calibration_virtuelle.png')
+'synthetic icon, never loaded by the compiler double' | Set-Content -LiteralPath (Join-Path $fixture 'assets/dper_measure.ico')
 'private photo' | Set-Content -LiteralPath (Join-Path $fixture 'assets/private.png')
 'private project' | Set-Content -LiteralPath (Join-Path $fixture 'private.dperproj')
 '/dist/' | Set-Content -LiteralPath (Join-Path $fixture '.gitignore')
@@ -84,11 +85,11 @@ Check 'refus modifications suivies et fichiers non suivis' {
 }
 Check 'liste fermée sans photo/projet privés' {
     $files = @(Get-DperPayloadPlan $fixture $binary)
-    Require ($files.Count -eq 4) 'Liste incomplète.'
-    Require (($files.RelativePath -join ',') -eq 'dper_measure.exe,assets/demo_calibration_virtuelle.png,LICENSE.txt,NOTICE_UTILISATEUR.md') 'Liste non conforme.'
+    Require ($files.Count -eq 5) 'Liste incomplète.'
+    Require (($files.RelativePath -join ',') -eq 'dper_measure.exe,assets/demo_calibration_virtuelle.png,assets/dper_measure.ico,LICENSE.txt,NOTICE_UTILISATEUR.md') 'Liste non conforme.'
     $iss = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'DPER_MEASURE.iss') -Raw
     Require ($iss -notmatch '(?im)^Source:.*\*|recursesubdirs') 'Inclusion récursive interdite.'
-    Require (($iss -split '\r?\n' | Where-Object { $_ -match '^Source:' }).Count -eq 4) 'Liste Inno incohérente.'
+    Require (($iss -split '\r?\n' | Where-Object { $_ -match '^Source:' }).Count -eq 5) 'Liste Inno incohérente.'
 }
 Check 'fichier requis absent et fichier vide refusés' {
     $path = Join-Path $fixture 'LICENSE'
@@ -148,7 +149,7 @@ Check 'orchestration et manifestes avec doublures, aucun écrasement' {
     Require (Test-Path -LiteralPath $output) 'Sortie manquante.'
     $manifest = Get-Content -LiteralPath (Join-Path (Split-Path $output -Parent) 'manifest.json') -Raw | ConvertFrom-Json
     Require ($manifest.source_commit -eq $revision -and $manifest.target -eq 'x86_64-pc-windows-msvc') 'Traçabilité perdue.'
-    Require ($manifest.files.Count -eq 4) 'Inventaire incorrect.'
+    Require ($manifest.files.Count -eq 5) 'Inventaire incorrect.'
     Require ($manifest.installer_sha256 -eq (Get-FileHash -LiteralPath $output).Hash) 'Empreinte incorrecte.'
     Reject { & $builder -SourceCommit $revision } '*livraison existe déjà*'
 }

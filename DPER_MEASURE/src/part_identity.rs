@@ -100,8 +100,20 @@ impl PartIdentity {
     }
 }
 
+const CATALOG_DIRECTORY: &str = ".dper-measure-parts";
+
+pub(super) fn validate_document_folder(folder: &Path) -> Result<(), String> {
+    let resolved = folder.canonicalize().ok();
+    if std::iter::once(folder).chain(resolved.as_deref()).any(|path| {
+        path.components().any(|component| component.as_os_str().eq_ignore_ascii_case(CATALOG_DIRECTORY))
+    }) {
+        return Err("Choisissez un dossier de projet ou de session. .dper-measure-parts est réservé au registre des lots et pièces.".into());
+    }
+    Ok(())
+}
+
 fn catalog_lot_path(root: &Path, lot: &str) -> PathBuf {
-    root.join(".dper-measure-parts").join(encode_key(lot))
+    root.join(CATALOG_DIRECTORY).join(encode_key(lot))
 }
 
 fn encode_key(value: &str) -> String {

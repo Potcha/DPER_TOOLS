@@ -19,25 +19,30 @@ $versionSource = git rev-parse HEAD
 La version affichée provient de `[package].version` dans Cargo.toml. Le build
 impose la cible MSVC x64 et le dossier `dist/packaging-build`, même si
 `CARGO_TARGET_DIR` désigne un autre emplacement. Il utilise Cargo.lock avec
-`--locked`, vérifie l'en-tête PE du binaire puis prépare une copie des quatre
+`--locked`, vérifie l'en-tête PE du binaire puis prépare une copie des cinq
 fichiers autorisés. Inno ne lit plus un ancien binaire de `target/release`.
 
 Sortie : `dist/installer/<version>_<12 premiers caractères du commit>/`, contenant
 l'installateur et `manifest.json`. Celui-ci conserve le commit complet, la version,
-la cible, la version rustc, l'empreinte de Cargo.lock, les quatre fichiers et
+la cible, la version rustc, l'empreinte de Cargo.lock, les fichiers installés et
 l'empreinte de l'installateur. Une livraison existante n'est pas écrasée.
 Ce processus assure une sélection et une traçabilité des sources ; il ne
 garantit pas une identité binaire entre deux environnements de compilation.
 
 Les seules entrées distribuées sont `dper_measure.exe`, `LICENSE.txt`,
-`NOTICE_UTILISATEUR.md` et `assets/demo_calibration_virtuelle.png`. L'atlas des
-icônes est embarqué dans l'exécutable. Les captures, projets, PDF de travail,
+`NOTICE_UTILISATEUR.md`, `assets/demo_calibration_virtuelle.png` et
+`assets/dper_measure.ico`. Les raccourcis Windows utilisent l'icône installée.
+L'atlas des icônes du ruban est embarqué dans l'exécutable. Les captures, projets, PDF de travail,
 autres assets et secrets locaux ne sont pas copiés. La notice décrit les outils
 PDF/OCR/vidéo externes et le runtime Visual C++ x64 requis par l'application.
 
 Les builds, préparations et sorties restent sous `dist/`, déjà ignoré par Git.
 En cas d'échec, les préparations ne sont pas publiées et restent inspectables.
 Les sorties ne sont ni signées ni téléchargées/publiées automatiquement.
+
+Lorsque la page de téléchargement de DPER_Measure est publiée, renseigner
+`DPER_MEASURE_DOWNLOAD_URL` dans l’environnement de compilation pour afficher
+son lien dans l’onglet Aide.
 
 ## Vérifications ciblées
 
@@ -114,7 +119,7 @@ restent à vérifier avant la clôture de DPM-31. L'installateur n'est pas sign�
    approuvé dans un dossier propre, après sauvegarde/livraison des modifications
    locales utiles. Ne pas effacer les changements locaux pour contourner le refus.
 2. Exécuter le script de production. Vérifier le commit, la version et les SHA-256
-   du manifeste, puis le contenu exact des quatre fichiers installés.
+   du manifeste, puis le contenu exact des fichiers installés.
 3. Sur une machine Windows x64 de test sans runtime Visual C++, vérifier le
    message de refus. Installer le runtime puis reprendre l'installation.
 4. Lancer l'application depuis le menu Démarrer. Vérifier les icônes et l'ouverture

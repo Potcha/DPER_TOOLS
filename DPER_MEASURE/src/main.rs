@@ -22,7 +22,10 @@ mod ui_widgets;
 mod ribbon;
 mod ribbon_ui;
 mod ui_review;
+mod android_usb;
 mod camera;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod lumix_usb;
 #[cfg(test)]
 mod camera_selection_tests;
 #[cfg(test)]
@@ -112,9 +115,19 @@ struct PendingCamera {
     task: CameraTask,
     name: String,
     device_id: String,
+    requested_mode: Option<nokhwa::utils::CameraFormat>,
     revision: u64,
     deadline: Instant,
     reply: Option<CameraOpenReply>,
+}
+
+struct PendingLumixPhoto {
+    result: std::sync::mpsc::Receiver<camera::StillPhotoResult>,
+    destination: PathBuf,
+    file: tempfile::NamedTempFile,
+    overwrite: bool,
+    capture_id: String,
+    revision: u64,
 }
 use ui_widgets::{Icon as UiIcon, MenuItemTone, RibbonIcon, Tone, UiTokens};
 use ui_widgets::paint_icon as paint_ui_icon;
@@ -454,6 +467,7 @@ fn measurement_icon(tool: Tool) -> UiIcon {
     match tool {
         Tool::Distance | Tool::PointLineDistance => UiIcon::Distance,
         Tool::Polyline | Tool::Polygon => UiIcon::Polyline,
+        Tool::Spline => UiIcon::Spline,
         Tool::Angle | Tool::Arc => UiIcon::Angle,
         Tool::Circle | Tool::CircleFit | Tool::Ellipse => UiIcon::Point,
         Tool::Rectangle => UiIcon::Image,
@@ -780,6 +794,53 @@ fn run_cli(arguments: &[String]) -> i32 {
     }
 }
 
+#[cfg(windows)]
+struct TaskbarIcon(windows_sys::Win32::UI::WindowsAndMessaging::HICON);
+
+#[cfg(windows)]
+impl TaskbarIcon {
+    fn load() -> Option<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            LoadImageW, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE,
+        };
+
+        let relative = Path::new("assets/dper_measure.ico");
+        let executable = std::env::current_exe().ok();
+        let installed = executable.as_deref().and_then(Path::parent)
+            .map(|directory| directory.join(relative));
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+        installed.into_iter().chain([source]).find_map(|path| {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            // The nul-terminated path stays valid for the duration of LoadImageW.
+            let handle = unsafe {
+                LoadImageW(std::ptr::null_mut(), wide.as_ptr(), IMAGE_ICON, 0, 0,
+                    LR_LOADFROMFILE | LR_DEFAULTSIZE)
+            };
+            (!handle.is_null()).then(|| Self(handle))
+        })
+    }
+
+    fn apply(&self, context: &eframe::CreationContext<'_>) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, ICON_BIG, WM_SETICON};
+
+        if let Ok(window) = context.window_handle() {
+            if let RawWindowHandle::Win32(handle) = window.as_raw() {
+                // The owner remains alive until run_native returns and the window is closed.
+                unsafe { SendMessageW(handle.hwnd.get() as _, WM_SETICON, ICON_BIG as _, self.0 as _); }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TaskbarIcon {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(self.0); }
+    }
+}
+
 fn main() -> eframe::Result {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     if arguments.first().is_some_and(|argument| argument == "--ui-review") {
@@ -788,11 +849,23 @@ fn main() -> eframe::Result {
     if arguments.first().is_some_and(|argument| argument == "--cli") {
         std::process::exit(run_cli(&arguments[1..]));
     }
+    let icon = image::load_from_memory_with_format(
+        include_bytes!("../assets/dper_measure.ico"),
+        image::ImageFormat::Ico,
+    ).expect("L’icône DPER_Measure intégrée doit être un fichier ICO valide").into_rgba8();
+    let (width, height) = icon.dimensions();
     let native = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0])
+            .with_icon(egui::IconData { rgba: icon.into_raw(), width, height }),
         ..Default::default()
     };
-    eframe::run_native("DPER_Measure — Microscope & métrologie", native, Box::new(|cc| {
+    #[cfg(windows)]
+    let taskbar_icon = std::rc::Rc::new(TaskbarIcon::load());
+    #[cfg(windows)]
+    let window_icon = taskbar_icon.clone();
+    eframe::run_native("DPER_Measure — Microscope & métrologie", native, Box::new(move |cc| {
+        #[cfg(windows)]
+        if let Some(icon) = window_icon.as_ref() { icon.apply(cc); }
         cc.egui_ctx.set_visuals(dper_visuals());
         let mut style = (*cc.egui_ctx.style()).clone();
         style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
@@ -1080,6 +1153,14 @@ struct AnnotationVisual {
     badge: Option<Rect>,
 }
 
+struct AnnotationBadgeDrag {
+    id: String,
+    capture_id: String,
+    pointer_origin: Pos2,
+    center_offset: Vec2,
+    preview: Option<Point>,
+}
+
 #[derive(Clone, Copy)]
 struct EditHandle {
     position: Pos2,
@@ -1172,10 +1253,10 @@ struct ProjectSearchWindow {
 enum AnnotationTargetMode { SelectedMeasurement, Point, Zone }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RibbonTab { Camera, Capture, Files, Calibration, Measurements, Inspection, Image, Exports, Automation }
+enum RibbonTab { Camera, Capture, Files, Calibration, Measurements, Inspection, Image, Exports, Automation, Help }
 
 impl RibbonTab {
-    const ALL: [(Self, &'static str, RibbonIcon); 9] = [
+    const SCROLLABLE: [(Self, &'static str, RibbonIcon); 9] = [
         (Self::Camera, "Caméra", RibbonIcon::Camera),
         (Self::Capture, "Capture", RibbonIcon::Capture),
         (Self::Files, "Fichiers", RibbonIcon::Files),
@@ -1204,6 +1285,7 @@ struct DperMeasureApp {
     selected_annotations: BTreeSet<String>,
     selection_marquee: Option<SelectionMarquee>,
     measurement_group_move: Option<MeasurementGroupMove>,
+    annotation_badge_drag: Option<AnnotationBadgeDrag>,
     calibration_point_edit: Option<CalibrationPointEditGesture>,
     right_panel_annotations: bool,
     display_texture_dirty: bool,
@@ -1216,21 +1298,28 @@ struct DperMeasureApp {
     pattern_dialog: Option<drawing_ui::PatternDialog>,
     numeric_resize_dialog: Option<numeric_resize_ui::NumericResizeDialog>,
     confirm_close_image: bool,
+    confirm_resume_stream: Option<(String, u64)>,
     workflow_open_reference_panel: bool,
     active_ribbon_tab: RibbonTab,
+    show_help_manual: bool,
     tab_icon_sheet: Option<egui::TextureHandle>,
-    cameras: Vec<(nokhwa::utils::CameraIndex, String, String)>,
+    cameras: Vec<(camera::CameraInput, String, String)>,
     selected_camera: usize,
+    camera_source_kind: Option<camera::SourceKind>,
     camera_modes: Vec<camera::CameraMode>,
     camera_modes_camera: Option<String>,
     selected_camera_mode: Option<usize>,
     camera_controls: Vec<camera::CameraControlSetting>,
     camera_controls_camera: Option<String>,
-    show_camera_controls: bool,
+    camera_video_mode: bool,
+    android_zoom_step: u8,
+    pending_autofocus: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    autofocus_status: Option<String>,
     active_device: String,
     active_device_id: String,
     camera_task: Option<CameraTask>,
     pending_camera: Option<PendingCamera>,
+    pending_lumix_photo: Option<PendingLumixPhoto>,
     camera_frame_rate: u32,
     video_recording: Option<VideoRecording>,
     capture_delay_seconds: u8,
@@ -1321,6 +1410,7 @@ struct DperMeasureApp {
     session_saved: bool,
     document_revision: u64,
     directory: PathBuf,
+    session_directory: Option<PathBuf>,
     export_dialog: Option<folder_export::Dialog>,
     panorama_wizard: Option<PanoramaWizard>,
     show_panorama_wizard: bool,
@@ -1358,18 +1448,24 @@ impl DperMeasureApp {
         };
         Self {
             pan_mode: false, selected_measurements: BTreeSet::new(), selected_annotations: BTreeSet::new(),
-            selection_marquee: None, measurement_group_move: None, calibration_point_edit: None,
+            selection_marquee: None, measurement_group_move: None, annotation_badge_drag: None,
+            calibration_point_edit: None,
             right_panel_annotations: false, display_texture_dirty: false, display_correction_drag_active: false,
             display_history_priority: false, drawing_variant: drawing_variants::DrawingVariant::Line,
             drawing_radius_px: 10.0, construction_mode: false, construction_snap_enabled: true,
-            pattern_dialog: None, numeric_resize_dialog: None, confirm_close_image: false, workflow_open_reference_panel: false,
+            pattern_dialog: None, numeric_resize_dialog: None, confirm_close_image: false,
+            confirm_resume_stream: None, workflow_open_reference_panel: false,
             active_ribbon_tab: RibbonTab::Camera,
+            show_help_manual: false,
             tab_icon_sheet: None,
-            cameras, selected_camera: 0, camera_modes: Vec::new(), camera_modes_camera: None,
+            cameras, selected_camera: 0, camera_source_kind: None,
+            camera_modes: Vec::new(), camera_modes_camera: None,
             selected_camera_mode: None,
-            camera_controls: Vec::new(), camera_controls_camera: None, show_camera_controls: false,
+            camera_controls: Vec::new(), camera_controls_camera: None, camera_video_mode: false, android_zoom_step: 0,
+            pending_autofocus: None, autofocus_status: None,
             active_device: "Image importée".into(), active_device_id: "imported-image".into(),
-            camera_task: None, pending_camera: None, camera_frame_rate: 30, video_recording: None,
+            camera_task: None, pending_camera: None, pending_lumix_photo: None,
+            camera_frame_rate: 30, video_recording: None,
             capture_delay_seconds: 0, capture_timer: None,
             timelapse_interval_seconds: 1, timelapse_frame_count: 10, timelapse_capture: None,
             running: false, paused: false,
@@ -1424,7 +1520,7 @@ impl DperMeasureApp {
             inspection_panel_cache: None,
             reference_document: None,
             next_id: 1, session_saved: true, document_revision: 1,
-            directory, export_dialog: None, panorama_wizard: None, show_panorama_wizard: false,
+            directory, session_directory: None, export_dialog: None, panorama_wizard: None, show_panorama_wizard: false,
             rectification_wizard: None, show_rectification_wizard: false,
             project_search: None, part_identity: None, part_editor: None, show_project_search: false,
             show_guided_examples: false,
@@ -1527,6 +1623,7 @@ impl DperMeasureApp {
             id: id.clone(),
             text: text.chars().take(2000).collect(),
             target,
+            badge_position_native_px: None,
             created_at_unix_secs: SystemTime::now().duration_since(UNIX_EPOCH)
                 .unwrap_or_default().as_secs(),
         });
@@ -1838,15 +1935,34 @@ impl DperMeasureApp {
 
     fn refresh_cameras(&mut self) {
         let previous = self.cameras.get(self.selected_camera).map(|(_, _, id)| id.clone());
+        let keep_usb_selection = self.camera_source_kind.is_none()
+            && (self.selected_camera == usize::MAX
+                || previous.as_deref().is_some_and(|id| id.starts_with(camera::ANDROID_USB_ID_PREFIX)));
         self.cameras = camera::devices();
-        self.selected_camera = previous.as_ref().and_then(|previous|
-            self.cameras.iter().position(|(_, _, id)| id == previous)).unwrap_or(0);
-        if self.camera_selection_changed() {
+        self.select_camera_after_refresh(previous.as_deref(), keep_usb_selection);
+        self.message = format!("{} caméra(s) trouvée(s)", self.cameras.len());
+    }
+
+    fn camera_matches_source_kind(&self, name: &str, id: &str) -> bool {
+        self.camera_source_kind.is_none_or(|kind| camera::SourceKind::suggest(name, id) == Some(kind))
+    }
+
+    fn select_camera_after_refresh(&mut self, previous_id: Option<&str>, keep_usb_selection: bool) {
+        self.selected_camera = self.cameras.iter().position(|(_, name, id)|
+            Some(id.as_str()) == previous_id && self.camera_matches_source_kind(name, id))
+            .or_else(|| self.cameras.iter().position(|(input, name, id)| {
+                self.camera_matches_source_kind(name, id)
+                    && (!keep_usb_selection || matches!(input, camera::CameraInput::AndroidUsb(_)))
+                    && !(self.camera_source_kind == Some(camera::SourceKind::Smartphone)
+                        && name.ends_with("(Windows Virtual Camera)"))
+            })).unwrap_or(usize::MAX);
+
+        let selected_id = self.cameras.get(self.selected_camera).map(|(_, _, id)| id.as_str());
+        if selected_id != self.camera_modes_camera.as_deref() {
             self.camera_modes.clear();
             self.camera_modes_camera = None;
             self.selected_camera_mode = None;
         }
-        self.message = format!("{} caméra(s) trouvée(s)", self.cameras.len());
     }
 
     fn camera_selection_changed(&self) -> bool {
@@ -1870,7 +1986,7 @@ impl DperMeasureApp {
             return;
         }
         match self.start_camera_index(self.selected_camera) {
-            Ok(()) => self.message = "Ouverture du flux USB UVC…".into(),
+            Ok(()) => self.message = "Ouverture du flux caméra…".into(),
             Err(error) => self.message = error,
         }
     }
@@ -1898,15 +2014,39 @@ impl DperMeasureApp {
             self.freeze_capture();
             return;
         }
-        if !self.pending.is_empty() || self.point_edit.is_some() || self.calibration_mode || self.annotation_mode {
-            self.message = "Terminez ou annulez l'action en cours avant de reprendre le flux.".into();
+        if let Err(error) = self.check_resume_stream() {
+            self.message = error;
             return;
         }
-        if !self.session_saved && !self.measurements.is_empty() {
-            self.message = "Enregistrez le contexte avant la reprise : les mesures liées à l'image seraient effacées.".into();
+        if self.resume_stream_needs_save() {
+            self.confirm_resume_stream = Some((self.capture_id.clone(), self.document_revision));
             return;
         }
+        if let Err(error) = self.resume_stream(false) { self.message = error; }
+    }
+
+    fn check_resume_stream(&self) -> Result<(), String> {
+        if !self.running { return Err("Aucun flux caméra à reprendre.".into()); }
+        if !self.paused { return Err("Le flux caméra est déjà en direct.".into()); }
+        if self.has_unfinished_image_action() || self.pattern_dialog.is_some() || self.mcp_mutation_blocked() {
+            return Err("Terminez ou annulez l’action en cours avant de reprendre le flux.".into());
+        }
+        Ok(())
+    }
+
+    fn resume_stream_needs_save(&self) -> bool {
+        !self.session_saved && (!self.measurements.is_empty() || !self.annotations.is_empty())
+    }
+
+    fn resume_stream(&mut self, discard_unsaved: bool) -> Result<(), String> {
+        self.check_resume_stream()?;
+        if !discard_unsaved && self.resume_stream_needs_save() {
+            return Err("Enregistrez le projet de la capture avant de reprendre le flux.".into());
+        }
+        self.confirm_resume_stream = None;
         self.measurements.clear();
+        self.annotations.clear();
+        self.measurement_audit_history.clear();
         let reference_associations_reset = if let Some(document) = self.reference_document.as_mut() {
             for dimension in &mut document.dimensions { dimension.measurement_id = None; }
             true
@@ -1915,7 +2055,7 @@ impl DperMeasureApp {
         self.undo_history.clear(); self.redo_history.clear(); self.point_edit = None;
         self.calibration_history.clear();
         if let Some(profile) = self.calibration.clone() { self.calibration_history.push(profile); }
-        self.selected_measurement = None;
+        self.set_combined_selection(Vec::new(), Vec::new());
         self.selection_mode = false;
         self.capture_id = new_capture_id();
         self.document_revision = self.document_revision.wrapping_add(1);
@@ -1929,6 +2069,7 @@ impl DperMeasureApp {
         self.quality_assessment = None;
         self.paused = false;
         self.message = "Flux repris : les mesures suivantes appartiendront à une nouvelle capture.".into();
+        Ok(())
     }
 
     fn poll_camera(&mut self, ctx: &egui::Context) {
@@ -2033,7 +2174,7 @@ impl DperMeasureApp {
                 self.live_alignment_assessment = Some(assessment);
                 self.set_image(ctx, ImageData {
                     width: frame.width, height: frame.height,
-                    rgb: frame.rgb, source: "Flux USB direct".into(),
+                    rgb: frame.rgb, source: self.live_camera_source().into(),
                 }, false);
             }
         }
@@ -2042,7 +2183,7 @@ impl DperMeasureApp {
         ctx.request_repaint_after(Duration::from_millis(poll_ms));
     }
 
-    fn poll_capture_timer(&mut self, ctx: &egui::Context) {
+    fn poll_capture_timer(&mut self) {
         let ready = self.capture_timer.as_ref().is_some_and(|timer| Instant::now() >= timer.capture_at);
         if !ready { return; }
         let Some(mut timer) = self.capture_timer.take() else { return; };
@@ -2055,11 +2196,11 @@ impl DperMeasureApp {
             self.message = "Capture différée annulée : aucune image disponible.".into();
             return;
         };
-        self.set_image(ctx, ImageData {
+        let image = ImageData {
             width: frame.width, height: frame.height, rgb: frame.rgb,
-            source: "Flux USB direct · meilleur piqué observé".into(),
-        }, false);
-        match self.capture_photo_to_path(&timer.destination, false) {
+            source: format!("{} · meilleur piqué observé", self.live_camera_source()),
+        };
+        match self.write_photo_to_path(&image, &timer.destination, false) {
             Ok(path) => self.message = format!(
                 "Photo différée enregistrée : {path} · image la plus nette observée pendant la fenêtre de capture.",
             ),
@@ -2068,6 +2209,14 @@ impl DperMeasureApp {
     }
 
     fn start_time_lapse(&mut self) {
+        if self.pending_autofocus.is_some() {
+            self.message = "Attendez la fin de la commande autofocus.".into();
+            return;
+        }
+        if self.pending_lumix_photo.is_some() {
+            self.message = "Attendez la fin de la prise de vue Lumix.".into();
+            return;
+        }
         if !self.running || self.paused {
             self.message = "Le time-lapse nécessite un flux caméra en direct.".into();
             return;
@@ -2080,7 +2229,7 @@ impl DperMeasureApp {
             self.message = "Aucune image caméra disponible pour le time-lapse.".into();
             return;
         }
-        let Some(parent) = rfd::FileDialog::new().set_directory(&self.directory).pick_folder() else { return; };
+        let Some(parent) = rfd::FileDialog::new().set_directory(self.session_directory()).pick_folder() else { return; };
         self.start_time_lapse_at(&parent, Instant::now(), SystemTime::now());
     }
 
@@ -2231,6 +2380,14 @@ impl DperMeasureApp {
     }
 
     fn start_video_recording(&mut self) {
+        if self.pending_autofocus.is_some() {
+            self.message = "Attendez la fin de la commande autofocus.".into();
+            return;
+        }
+        if self.pending_lumix_photo.is_some() {
+            self.message = "Attendez la fin de la prise de vue Lumix.".into();
+            return;
+        }
         if !self.running || self.paused {
             self.message = "L'enregistrement MP4 nécessite un flux caméra en direct.".into();
             return;
@@ -2243,7 +2400,7 @@ impl DperMeasureApp {
             self.message = "Aucune image caméra disponible pour l'enregistrement.".into();
             return;
         }
-        let Some(path) = rfd::FileDialog::new().set_directory(&self.directory)
+        let Some(path) = rfd::FileDialog::new().set_directory(self.session_directory())
             .set_file_name("inspection.mp4").add_filter("Vidéo MP4", &["mp4"]).save_file() else { return; };
         self.start_video_recording_at(path, SystemTime::now());
     }
@@ -2325,8 +2482,65 @@ impl DperMeasureApp {
         }
     }
 
+    fn default_document_directory(&self) -> &Path {
+        self.settings.default_document_directory.as_deref()
+            .unwrap_or(&self.directory)
+    }
+
+    fn session_directory(&self) -> &Path {
+        self.session_directory.as_deref().unwrap_or_else(|| self.default_document_directory())
+    }
+
+    fn document_file_dialog(&self) -> rfd::FileDialog {
+        let folder = self.session_directory();
+        if folder.is_dir() || fs::create_dir_all(folder).is_ok() {
+            rfd::FileDialog::new().set_directory(folder)
+        } else {
+            rfd::FileDialog::new()
+        }
+    }
+
+    fn choose_session_directory(&mut self) {
+        if let Some(folder) = self.document_file_dialog().set_title("Choisir le dossier de session").pick_folder() {
+            if let Err(error) = part_identity::validate_document_folder(&folder) {
+                self.message = error;
+                return;
+            }
+            self.message = format!("Dossier de session : {}", folder.display());
+            self.session_directory = Some(folder);
+        }
+    }
+
+    fn choose_default_document_directory(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("Choisir le dossier par défaut");
+        if self.default_document_directory().is_dir() {
+            dialog = dialog.set_directory(self.default_document_directory());
+        }
+        let Some(folder) = dialog.pick_folder() else { return; };
+        if let Err(error) = part_identity::validate_document_folder(&folder) {
+            self.message = error;
+            return;
+        }
+        let mut settings = self.settings.clone();
+        settings.default_document_directory = Some(folder.clone());
+        match storage::save_settings(&settings) {
+            Ok(()) => {
+                self.settings = settings;
+                self.message = format!("Dossier par défaut enregistré : {}", folder.display());
+            }
+            Err(error) => self.message = format!("Impossible d’enregistrer le dossier par défaut : {error}"),
+        }
+    }
+
+    fn use_project_directory(&mut self, project_path: &Path) {
+        let absolute = std::path::absolute(project_path).unwrap_or_else(|_| project_path.to_path_buf());
+        self.session_directory = absolute.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+    }
+
     fn open_image(&mut self, ctx: &egui::Context) {
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = self.document_file_dialog()
             .add_filter("Image", &["png", "jpg", "jpeg", "bmp", "tif", "tiff"]).pick_file() else { return; };
         match self.open_image_path(ctx, &path) {
             Ok(()) => self.message = format!("Ouvert : {}", path.display()),
@@ -2817,103 +3031,144 @@ impl DperMeasureApp {
         }
     }
 
-    fn camera_controls_window(&mut self, ctx: &egui::Context) {
-        if !self.show_camera_controls { return; }
+    fn poll_autofocus(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(reply) = &self.pending_autofocus else { return; };
+        let message = match reply.try_recv() {
+            Ok(Ok(())) => "Commande autofocus acceptée par le Lumix.".into(),
+            Ok(Err(error)) => error,
+            Err(TryRecvError::Disconnected) => "La caméra s’est arrêtée pendant la commande autofocus.".into(),
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+        };
+        self.pending_autofocus = None;
+        self.message = message.clone();
+        self.autofocus_status = Some(message);
+    }
+
+    fn set_android_camera_zoom(&mut self, step: u8) -> Result<(), String> {
+        let step = step.min(android_usb::MAX_ZOOM_STEP);
+        if step == self.android_zoom_step { return Ok(()); }
+        let task = self.camera_task.as_ref().ok_or("Le smartphone USB a été déconnecté.")?;
+        task.request_android_zoom(step)?;
+        self.clear_android_zoom_label();
+        self.android_zoom_step = step;
+        let factor = android_usb::zoom_factor(step);
+        if step != 0 {
+            self.optical_setup.push_str(&format!(" · Zoom USB ×{factor:.2}"));
+        }
+        self.activate_saved_calibration();
+        self.document_revision = self.document_revision.wrapping_add(1);
+        Ok(())
+    }
+
+    fn clear_android_zoom_label(&mut self) {
+        if self.android_zoom_step == 0 { return; }
+        let factor = android_usb::zoom_factor(self.android_zoom_step);
+        let suffix = format!(" · Zoom USB ×{factor:.2}");
+        if let Some(base) = self.optical_setup.strip_suffix(&suffix) {
+            self.optical_setup = base.to_owned();
+        }
+        self.android_zoom_step = 0;
+    }
+
+    fn request_lumix_autofocus(&mut self, ctx: &egui::Context) {
+        let result = self.camera_task.as_ref().ok_or("Le Lumix USB a été déconnecté.".to_owned())
+            .and_then(CameraTask::request_autofocus);
+        match result {
+            Ok(reply) => {
+                self.pending_autofocus = Some(reply);
+                self.autofocus_status = Some("Demande autofocus en cours…".into());
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(error) => self.autofocus_status = Some(error),
+        }
+    }
+
+    fn driver_camera_controls(&mut self, ui: &mut egui::Ui, updates_allowed: bool) {
         let mut commands = Vec::new();
-        let updates_allowed = self.running && self.capture_timer.is_none()
-            && self.timelapse_capture.is_none() && self.video_recording.is_none();
-        egui::Window::new("Réglages exposés par la caméra")
-            .open(&mut self.show_camera_controls)
-            .default_width(440.0)
-            .show(ctx, |ui| {
-                ui.label("Seuls les contrôles fournis par le pilote apparaissent. Le matériel peut ignorer ou refuser une valeur.");
-                if !updates_allowed {
-                    ui.weak("Les commandes sont verrouillées pendant une capture, une vidéo ou un time-lapse.");
-                }
-                if self.camera_controls.is_empty() {
-                    ui.label("Aucun réglage n’est exposé par ce pilote.");
-                }
-                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                    for confirmed in &self.camera_controls {
-                        let mut setting = confirmed.clone();
-                        let updates_allowed = updates_allowed && setting.active;
-                        let mut changed = false;
-                        ui.horizontal(|ui| {
-                            match &mut setting.value {
-                                camera::CameraControlValue::Integer { value, range, step } => {
-                                    ui.label(&setting.name);
-                                    let response = if let Some((minimum, maximum)) = *range {
-                                        ui.add_enabled(setting.writable && updates_allowed,
-                                            egui::Slider::new(value, minimum..=maximum).step_by(*step as f64))
-                                    } else {
-                                        ui.add_enabled(setting.writable && updates_allowed,
-                                            egui::DragValue::new(value).speed(*step as f64))
-                                    };
-                                    changed = response.changed();
-                                }
-                                camera::CameraControlValue::Float { value, range, step } => {
-                                    ui.label(&setting.name);
-                                    let response = if let Some((minimum, maximum)) = *range {
-                                        ui.add_enabled(setting.writable && updates_allowed,
-                                            egui::Slider::new(value, minimum..=maximum).step_by(*step))
-                                    } else {
-                                        ui.add_enabled(setting.writable && updates_allowed,
-                                            egui::DragValue::new(value).speed(*step))
-                                    };
-                                    changed = response.changed();
-                                }
-                                camera::CameraControlValue::Boolean { value } => {
-                                    changed = ui.add_enabled(setting.writable && updates_allowed,
-                                        egui::Checkbox::new(value, &setting.name)).changed();
-                                }
-                                camera::CameraControlValue::Enum { value, options } => {
-                                    ui.label(&setting.name);
-                                    let previous = *value;
-                                    egui::ComboBox::from_id_salt(format!("camera-control-{:?}", setting.id))
-                                        .selected_text(value.to_string())
-                                        .show_ui(ui, |ui| {
-                                            for option in options.iter() {
-                                                ui.add_enabled_ui(setting.writable && updates_allowed, |ui| {
-                                                    ui.selectable_value(value, *option, option.to_string());
-                                                });
-                                            }
-                                        });
-                                    changed = *value != previous;
-                                }
-                                camera::CameraControlValue::Text { value } => {
-                                    ui.label(&setting.name);
-                                    changed = ui.add_enabled(setting.writable && updates_allowed,
-                                        egui::TextEdit::singleline(value).desired_width(170.0)).changed();
-                                }
-                                camera::CameraControlValue::ReadOnly(display) => {
-                                    ui.label(format!("{} · {}", setting.name, display));
-                                }
-                            }
-                        });
-                        if changed {
-                            let command = match &setting.value {
-                                camera::CameraControlValue::Integer { value, .. } =>
-                                    Some(nokhwa::utils::ControlValueSetter::Integer(*value)),
-                                camera::CameraControlValue::Float { value, .. } =>
-                                    Some(nokhwa::utils::ControlValueSetter::Float(*value)),
-                                camera::CameraControlValue::Boolean { value } =>
-                                    Some(nokhwa::utils::ControlValueSetter::Boolean(*value)),
-                                camera::CameraControlValue::Enum { value, .. } =>
-                                    Some(nokhwa::utils::ControlValueSetter::EnumValue(*value)),
-                                camera::CameraControlValue::Text { value } =>
-                                    Some(nokhwa::utils::ControlValueSetter::String(value.clone())),
-                                camera::CameraControlValue::ReadOnly(_) => None,
+        egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+            for confirmed in &self.camera_controls {
+                let mut setting = confirmed.clone();
+                let updates_allowed = updates_allowed && setting.active;
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    match &mut setting.value {
+                        camera::CameraControlValue::Integer { value, range, step } => {
+                            ui.label(&setting.name);
+                            let response = if let Some((minimum, maximum)) = *range {
+                                ui.add_enabled(setting.writable && updates_allowed,
+                                    egui::Slider::new(value, minimum..=maximum).step_by(*step as f64))
+                            } else {
+                                ui.add_enabled(setting.writable && updates_allowed,
+                                    egui::DragValue::new(value).speed(*step as f64))
                             };
-                            if let Some(command) = command { commands.push((setting.id, command)); }
+                            changed = response.changed();
                         }
-                        ui.label(egui::RichText::new(format!("{} · {} · {}",
-                            if setting.active { "actif" } else { "inactif" },
-                            if setting.writable { "modifiable" } else { "lecture seule" },
-                            setting.flags)).small().weak());
-                        ui.separator();
+                        camera::CameraControlValue::Float { value, range, step } => {
+                            ui.label(&setting.name);
+                            let response = if let Some((minimum, maximum)) = *range {
+                                ui.add_enabled(setting.writable && updates_allowed,
+                                    egui::Slider::new(value, minimum..=maximum).step_by(*step))
+                            } else {
+                                ui.add_enabled(setting.writable && updates_allowed,
+                                    egui::DragValue::new(value).speed(*step))
+                            };
+                            changed = response.changed();
+                        }
+                        camera::CameraControlValue::Boolean { value } => {
+                            changed = ui.add_enabled(setting.writable && updates_allowed,
+                                egui::Checkbox::new(value, &setting.name)).changed();
+                        }
+                        camera::CameraControlValue::Enum { value, options } => {
+                            ui.label(&setting.name);
+                            let previous = *value;
+                            egui::ComboBox::from_id_salt(format!("camera-control-{:?}", setting.id))
+                                .selected_text(value.to_string())
+                                .show_ui(ui, |ui| {
+                                    for option in options.iter() {
+                                        ui.add_enabled_ui(setting.writable && updates_allowed, |ui| {
+                                            ui.selectable_value(value, *option, option.to_string());
+                                        });
+                                    }
+                                });
+                            changed = *value != previous;
+                        }
+                        camera::CameraControlValue::Text { value } => {
+                            ui.label(&setting.name);
+                            changed = ui.add_enabled(setting.writable && updates_allowed,
+                                egui::TextEdit::singleline(value).desired_width(170.0)).changed();
+                        }
+                        camera::CameraControlValue::ReadOnly(display) => {
+                            ui.label(format!("{} · {}", setting.name, display));
+                        }
                     }
                 });
-            });
+                if changed {
+                    let command = match &setting.value {
+                        camera::CameraControlValue::Integer { value, .. } =>
+                            Some(nokhwa::utils::ControlValueSetter::Integer(*value)),
+                        camera::CameraControlValue::Float { value, .. } =>
+                            Some(nokhwa::utils::ControlValueSetter::Float(*value)),
+                        camera::CameraControlValue::Boolean { value } =>
+                            Some(nokhwa::utils::ControlValueSetter::Boolean(*value)),
+                        camera::CameraControlValue::Enum { value, .. } =>
+                            Some(nokhwa::utils::ControlValueSetter::EnumValue(*value)),
+                        camera::CameraControlValue::Text { value } =>
+                            Some(nokhwa::utils::ControlValueSetter::String(value.clone())),
+                        camera::CameraControlValue::ReadOnly(_) => None,
+                    };
+                    if let Some(command) = command { commands.push((setting.id, command)); }
+                }
+                ui.label(egui::RichText::new(format!("{} · {} · {}",
+                    if setting.active { "actif" } else { "inactif" },
+                    if setting.writable { "modifiable" } else { "lecture seule" },
+                    setting.flags)).small().weak());
+                ui.separator();
+            }
+        });
         if !commands.is_empty() {
             let mut errors = Vec::new();
             if let Some(task) = self.camera_task.as_ref() {
@@ -3238,12 +3493,28 @@ impl DperMeasureApp {
                                 dimension.ocr_page.unwrap_or(1), confidence,
                                 bbox.left, bbox.top, bbox.width, bbox.height,
                             )).small().color(Color32::from_rgb(87, 106, 129)));
+                            let path = Path::new(&document.source_file);
+                            if matches!(path.extension().and_then(|extension| extension.to_str())
+                                .map(str::to_ascii_lowercase).as_deref(),
+                                Some("png" | "jpg" | "jpeg" | "bmp" | "tif" | "tiff"))
+                            {
+                                egui::CollapsingHeader::new("Voir la cote sur le plan")
+                                    .id_salt(("reference-ocr-preview", &dimension.id))
+                                    .show(ui, |ui| reference::show_raster_ocr_zone(
+                                        ui, path, document.source_fingerprint.as_deref(), bbox));
+                            }
                         } else if let Some(page) = dimension.ocr_page {
                             ui.label(egui::RichText::new(format!(
                                 "Texte de référence · page {page} · boîte OCR non applicable",
                             )).small().color(Color32::from_rgb(87, 106, 129)));
                         }
                         let comparison = reference::compare_dimension(dimension, measurements);
+                        if comparison_allowed && dimension.confirmed && !has_tolerance {
+                            if let Some(value) = comparison.measured_mm {
+                                let difference = value - dimension.nominal_mm;
+                                ui.label(format!("Écart au nominal {difference:+.3} mm"));
+                            }
+                        }
                         let color = if !comparison_allowed {
                             Color32::from_rgb(155, 111, 16)
                         } else {
@@ -3331,7 +3602,128 @@ impl DperMeasureApp {
         Ok(())
     }
 
+    fn lumix_photo_available(&self) -> bool {
+        self.running && self.camera_task.as_ref().is_some_and(CameraTask::supports_still_photo)
+    }
+
+    fn capture_lumix_photo(&mut self) {
+        if self.pending_autofocus.is_some() {
+            self.message = "Attendez la fin de la commande autofocus.".into();
+            return;
+        }
+        if self.pending_lumix_photo.is_some() {
+            self.message = "Une prise de vue Lumix est déjà en cours.".into();
+            return;
+        }
+        if !self.lumix_photo_available() || self.pending_camera.is_some() {
+            self.message = "Démarrez le flux du Lumix USB avant de prendre une photo.".into();
+            return;
+        }
+        if self.video_recording.is_some() || self.timelapse_capture.is_some() || self.capture_timer.is_some() {
+            self.message = "Terminez l’enregistrement ou la capture programmée avant de prendre une photo Lumix.".into();
+            return;
+        }
+        let Some(mut destination) = self.document_file_dialog()
+            .set_title("Enregistrer la photo originale du Lumix")
+            .set_file_name(format!("{}.jpg", new_id("lumix")))
+            .add_filter("Photo JPEG", &["jpg", "jpeg"])
+            .save_file() else { return; };
+        let jpeg_extension = destination.extension().and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"));
+        if !jpeg_extension { destination.set_extension("jpg"); }
+        let overwrite = jpeg_extension && destination.exists();
+        if overwrite && self.image.as_ref()
+            .is_some_and(|image| same_file::is_same_file(&destination, &image.source).unwrap_or(false))
+        {
+            self.message = "Choisissez un autre fichier pour conserver la photo actuellement ouverte.".into();
+            return;
+        }
+        if let Err(error) = self.queue_lumix_photo(destination, overwrite) {
+            self.message = error;
+        }
+    }
+
+    fn queue_lumix_photo(&mut self, destination: PathBuf, overwrite: bool) -> Result<(), String> {
+        let parent = destination.parent().filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|error| format!("Dossier de destination inaccessible : {error}"))?;
+        let result = self.camera_task.as_ref().ok_or("Le Lumix USB a été déconnecté.")?
+            .request_still_photo()?;
+        self.pending_lumix_photo = Some(PendingLumixPhoto {
+            result, destination, file, overwrite, capture_id: self.capture_id.clone(),
+            revision: self.document_revision,
+        });
+        self.message = "Prise de vue Lumix et transfert de l’original…".into();
+        Ok(())
+    }
+
+    fn poll_lumix_photo(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+
+        let Some(pending) = self.pending_lumix_photo.as_ref() else { return; };
+        let result = match pending.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err("La caméra s’est arrêtée pendant la prise de vue Lumix.".into()),
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+        };
+        let pending = self.pending_lumix_photo.take().unwrap();
+        match result.and_then(|photo| self.finish_lumix_photo(ctx, pending, photo)) {
+            Ok(message) => self.message = message,
+            Err(error) => self.message = format!("Photo Lumix : {error}"),
+        }
+    }
+
+    fn finish_lumix_photo(
+        &mut self, ctx: &egui::Context, mut pending: PendingLumixPhoto, photo: camera::StillPhoto,
+    ) -> Result<String, String> {
+        use std::io::Write as _;
+
+        pending.file.write_all(&photo.jpeg)
+            .map_err(|error| format!("Écriture de l’original impossible : {error}"))?;
+        let saved = if pending.overwrite {
+            pending.file.persist(&pending.destination)
+        } else {
+            pending.file.persist_noclobber(&pending.destination)
+        };
+        saved.map_err(|error| format!("Enregistrement de l’original impossible : {}", error.error))?;
+
+        let (width, height) = photo.image.dimensions();
+        let activate = self.lumix_photo_available() && self.pending_camera.is_none()
+            && pending.capture_id == self.capture_id && pending.revision == self.document_revision
+            && self.session_saved && !self.has_unfinished_image_action() && !self.mcp_mutation_blocked()
+            && self.pattern_dialog.is_none()
+            && !matches!(self.inspection_run, crate::inspection_run::InspectionRun::Running(..))
+            && self.video_recording.is_none() && self.timelapse_capture.is_none() && self.capture_timer.is_none();
+        if activate {
+            self.paused = true;
+            self.image_is_imported = false;
+            self.live_alignment = alignment::AlignmentState::Unknown;
+            self.live_alignment_assessment = None;
+            if let Some(document) = self.reference_document.as_mut() {
+                for dimension in &mut document.dimensions { dimension.measurement_id = None; }
+            }
+            self.set_combined_selection(Vec::new(), Vec::new());
+            self.selection_mode = false;
+            self.set_image(ctx, ImageData {
+                width, height, rgb: photo.image.into_raw(),
+                source: pending.destination.to_string_lossy().into_owned(),
+            }, true);
+            self.session_saved = self.reference_document.is_none();
+        }
+        Ok(format!("Photo originale du Lumix enregistrée · {width} × {height} px · {}{}",
+            pending.destination.display(),
+            if activate { " · Image active pour la mesure." } else { "" }))
+    }
+
     fn capture_photo(&mut self) {
+        if self.pending_lumix_photo.is_some() {
+            self.message = "Attendez la fin de la prise de vue Lumix.".into();
+            return;
+        }
         if self.video_recording.is_some() {
             self.message = "Arrêtez l'enregistrement MP4 avant de figer le flux pour une photo.".into();
             return;
@@ -3340,42 +3732,47 @@ impl DperMeasureApp {
             self.message = "Arrêtez le time-lapse avant une capture photo ponctuelle.".into();
             return;
         }
-        if self.capture_delay_seconds > 0 {
-            if !self.running || self.paused {
-                self.message = "La capture différée nécessite un flux caméra en direct.".into();
-                return;
-            }
-            if self.capture_timer.is_some() {
-                self.message = "Une capture différée est déjà en cours.".into();
-                return;
-            }
-            if let Err(error) = fs::create_dir_all(&self.directory) {
-                self.message = format!("Dossier inaccessible : {error}");
-                return;
-            }
-            let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-            let unique_stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-            let destination = self.directory.join(format!("dper_measure_{timestamp}_{unique_stamp}.png"));
-            self.capture_timer = Some(CaptureTimer {
-                destination, capture_at: Instant::now() + Duration::from_secs(self.capture_delay_seconds as u64),
-                best_frame: None, best_sharpness: f64::NEG_INFINITY, frames_seen: 0,
-            });
-            self.message = format!(
-                "Capture dans {} s · sélection automatique de la trame au piqué le plus élevé.",
-                self.capture_delay_seconds,
-            );
+        if self.capture_timer.is_some() {
+            self.message = "Une capture différée est déjà en cours.".into();
             return;
         }
-        if let Err(e) = fs::create_dir_all(&self.directory) {
-            self.message = format!("Dossier inaccessible : {e}"); return;
+        if self.image.is_none() {
+            self.message = "Aucune image à enregistrer.".into();
+            return;
         }
-        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default().as_secs();
-        let unique_stamp = SystemTime::now().duration_since(UNIX_EPOCH)
-            .unwrap_or_default().as_nanos();
-        let path = self.directory.join(format!("dper_measure_{timestamp}_{unique_stamp}.png"));
-        match self.capture_photo_to_path(&path, false) {
-            Ok(path) => self.message = format!("Photo PNG sauvegardée et image figée : {path}"),
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let Some(path) = self.document_file_dialog()
+            .set_title("Enregistrer la photo PNG")
+            .set_file_name(format!("dper_measure_{stamp}.png"))
+            .add_filter("Image PNG", &["png"]).save_file() else { return; };
+        self.save_chosen_photo(path);
+    }
+
+    fn save_chosen_photo(&mut self, mut path: PathBuf) {
+        let exact_png_name = path.extension().and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+        if !exact_png_name { path.set_extension("png"); }
+        if self.capture_delay_seconds > 0 && self.running && !self.paused {
+            if path.exists() {
+                self.message = "Choisissez un nouveau nom de fichier pour la photo différée.".into();
+                return;
+            }
+            self.capture_timer = Some(CaptureTimer {
+                destination: path,
+                capture_at: Instant::now() + Duration::from_secs(u64::from(self.capture_delay_seconds)),
+                best_frame: None, best_sharpness: f64::NEG_INFINITY, frames_seen: 0,
+            });
+            self.message = format!("Capture dans {} s · sélection de la trame la plus nette.", self.capture_delay_seconds);
+            return;
+        }
+        let result = if self.running && !self.paused {
+            self.image.as_ref().ok_or_else(|| "Aucune image à enregistrer.".to_string())
+                .and_then(|image| self.write_photo_to_path(image, &path, exact_png_name))
+        } else {
+            self.capture_photo_to_path(&path, exact_png_name)
+        };
+        match result {
+            Ok(path) => self.message = format!("Photo PNG enregistrée : {path}"),
             Err(error) => self.message = error,
         }
     }
@@ -3385,6 +3782,23 @@ impl DperMeasureApp {
             return Err("Terminez l'enregistrement ou la capture programmée avant de figer une photo.".into());
         }
         let image = self.image.as_ref().ok_or_else(|| "Aucune image à enregistrer.".to_string())?;
+        let path = self.write_photo_to_path(image, path, overwrite)?;
+        let was_running = self.running && !self.paused;
+        self.paused = true;
+        self.assess_current_quality();
+        if was_running {
+            self.capture_id = new_capture_id();
+            self.document_revision = self.document_revision.wrapping_add(1);
+        }
+        self.message = format!("Photo PNG sauvegardée et image figée : {}", path);
+        if !self.image_is_imported {
+            if let Some(data) = &mut self.image { data.source = path.clone(); }
+        }
+        self.document_revision = self.document_revision.wrapping_add(1);
+        Ok(path)
+    }
+
+    fn write_photo_to_path(&self, image: &ImageData, path: &Path, overwrite: bool) -> Result<String, String> {
         let mut path = path.to_path_buf();
         if path.extension().and_then(|ext| ext.to_str()).is_none_or(|ext| !ext.eq_ignore_ascii_case("png")) {
             path.set_extension("png");
@@ -3417,18 +3831,6 @@ impl DperMeasureApp {
         } else {
             capture_png::save(&path, image, provenance.as_ref())?;
         }
-        let was_running = self.running && !self.paused;
-        self.paused = true;
-        self.assess_current_quality();
-        if was_running {
-            self.capture_id = new_capture_id();
-            self.document_revision = self.document_revision.wrapping_add(1);
-        }
-        self.message = format!("Photo PNG sauvegardée et image figée : {}", path.display());
-        if !self.image_is_imported {
-            if let Some(data) = &mut self.image { data.source = path.to_string_lossy().into_owned(); }
-        }
-        self.document_revision = self.document_revision.wrapping_add(1);
         Ok(path.to_string_lossy().into_owned())
     }
 
@@ -3452,7 +3854,7 @@ impl DperMeasureApp {
             DataExportFormat::Dxf => ("dxf", "DXF", "Dessin DXF", "mesures.dxf"),
             DataExportFormat::OmeTiff => ("tif", "OME-TIFF", "Image OME-TIFF", "capture.ome.tif"),
         };
-        let Some(mut path) = rfd::FileDialog::new()
+        let Some(mut path) = self.document_file_dialog()
             .set_file_name(default_name)
             .add_filter(filter_name, &[extension])
             .save_file() else { return; };
@@ -4049,6 +4451,16 @@ impl DperMeasureApp {
                 }
             }
         } else { (p, false) };
+        if self.mode == Tool::Spline {
+            if self.pending.last().is_some_and(|&last| !geometry::is_nondegenerate(Tool::Spline, &[last, point])) {
+                self.message = "Placez le point suivant à un autre endroit.".into();
+                return;
+            }
+            if self.pending.len() >= 3 && self.pending.first() == Some(&point) {
+                self.finish_drawing(true);
+                return;
+            }
+        }
         if self.pending.is_empty() {
             self.pending_calibration_id = self.calibration.as_ref().map(|profile| profile.id.clone());
             self.pending_mm_per_pixel = self.mm_per_pixel;
@@ -4067,6 +4479,10 @@ impl DperMeasureApp {
     }
 
     fn finish_measurement(&mut self) {
+        self.finish_drawing(false);
+    }
+
+    fn finish_drawing(&mut self, close_spline: bool) {
         if !self.construction_mode && !self.quality_assessment.as_ref().is_some_and(|assessment| assessment.is_exploitable) {
             self.clear_pending();
             self.message = self.quality_gate_message();
@@ -4074,17 +4490,24 @@ impl DperMeasureApp {
         }
         let min = self.drawing_variant.required_points().unwrap_or_else(|| match self.mode {
             Tool::Polygon | Tool::CircleFit => 3,
-            Tool::Polyline => 2,
+            Tool::Polyline | Tool::Spline => 2,
             Tool::ObjectCount => 1,
             _ => self.mode.required_points().unwrap_or(2),
         });
         if self.pending.len() < min {
             self.message = format!("Il faut au moins {min} points"); return;
         }
-        let (kind, resolved_points) = match self.drawing_variant.resolve(&self.pending, self.drawing_radius_px) {
+        let (kind, mut resolved_points) = match self.drawing_variant.resolve(&self.pending, self.drawing_radius_px) {
             Ok(resolved) => resolved,
             Err(error) => { self.message = error; return; }
         };
+        if close_spline {
+            resolved_points.push(resolved_points[0]);
+            if !geometry::is_nondegenerate(kind, &resolved_points) {
+                self.message = "La spline fermée nécessite trois points de passage distincts.".into();
+                return;
+            }
+        }
         if self.image.as_ref().is_some_and(|image| geometry::exceeds_image_bounds(kind, &resolved_points, image.width, image.height)) {
             self.message = "La géométrie reconstruite dépasse l’image. Ajustez les points ou le rayon avant de terminer.".into();
             return;
@@ -4480,6 +4903,7 @@ impl DperMeasureApp {
             let kind = match input.kind.trim().to_ascii_lowercase().as_str() {
                 "distance" => Tool::Distance,
                 "polyline" => Tool::Polyline,
+                "spline" => Tool::Spline,
                 "angle" => Tool::Angle,
                 "circle" => Tool::Circle,
                 "rectangle" => Tool::Rectangle,
@@ -4546,6 +4970,7 @@ impl DperMeasureApp {
                 kind: match measurement.kind {
                     Tool::Distance => "distance",
                     Tool::Polyline => "polyline",
+                    Tool::Spline => "spline",
                     Tool::Angle => "angle",
                     Tool::Circle => "circle",
                     Tool::Rectangle => "rectangle",
@@ -4613,7 +5038,7 @@ impl DperMeasureApp {
                 let minimum = match after.kind {
                     Tool::Polygon | Tool::CircleFit | Tool::Ellipse | Tool::Arc | Tool::PointLineDistance => 3,
                     Tool::ParallelDistance => 4,
-                    Tool::Polyline => 2,
+                    Tool::Polyline | Tool::Spline => 2,
                     _ => 1,
                 };
                 if points.len() < minimum {
@@ -4790,7 +5215,7 @@ impl DperMeasureApp {
     }
 
     fn start_camera_with(&mut self, index: usize, open: impl FnOnce(
-        nokhwa::utils::CameraIndex, String, Option<nokhwa::utils::CameraFormat>, Option<CameraTask>,
+        camera::CameraInput, String, Option<nokhwa::utils::CameraFormat>, Option<CameraTask>,
     ) -> CameraTask) -> Result<(), String> {
         if self.pending_camera.is_some() {
             return Err("Une ouverture de caméra est déjà en cours.".into());
@@ -4801,15 +5226,17 @@ impl DperMeasureApp {
         if !self.session_saved || !self.pending.is_empty() || self.calibration_mode || self.point_edit.is_some() {
             return Err("Enregistrez le contexte et terminez ou annulez le tracé avant de changer d'image.".into());
         }
-        let (camera_index, name, device_id) = self.cameras.get(index).cloned()
+        let (input, name, device_id) = self.cameras.get(index).cloned()
             .ok_or_else(|| format!("Caméra d'indice {index} inexistante; appelez list_cameras."))?;
         if device_id.is_empty() { return Err("Le pilote ne fournit pas d’identifiant pour cette caméra.".into()); }
         let same_mode_device = self.camera_modes_camera.as_deref() == Some(device_id.as_str());
         let requested_mode = same_mode_device.then(|| self.selected_camera_mode
             .and_then(|mode_index| self.camera_modes.get(mode_index))
             .map(|mode| mode.format)).flatten();
-        // Some drivers grant exclusive access to one stream per device.
-        let previous = if device_id == self.active_device_id {
+        let android_usb = matches!(&input, camera::CameraInput::AndroidUsb(_));
+        // Windows' linked-phone camera and the USB reader may need the same lens.
+        let release_linked_phone = android_usb && self.active_device.ends_with("(Windows Virtual Camera)");
+        let previous = if device_id == self.active_device_id || release_linked_phone {
             self.camera_task.take()
         } else {
             None
@@ -4818,12 +5245,13 @@ impl DperMeasureApp {
             self.running = false;
             self.paused = true;
         }
-        let task = open(camera_index, device_id.clone(), requested_mode, previous);
+        let task = open(input, device_id.clone(), requested_mode, previous);
         self.pending_camera = Some(PendingCamera {
-            task, name, device_id, revision: self.document_revision,
-            deadline: Instant::now() + Duration::from_secs(10), reply: None,
+            task, name, device_id, requested_mode, revision: self.document_revision,
+            deadline: Instant::now() + if android_usb { android_usb::OPEN_TIMEOUT } else { Duration::from_secs(10) },
+            reply: None,
         });
-        self.message = "Ouverture du flux USB UVC…".into();
+        self.message = "Ouverture du flux caméra…".into();
         Ok(())
     }
 
@@ -4847,6 +5275,8 @@ impl DperMeasureApp {
                 return Err("Le contexte a changé pendant l’ouverture de la caméra.".into());
             }
             self.activate_camera(ctx, pending.task, pending.name, pending.device_id, format, modes);
+            self.selected_camera_mode = pending.requested_mode.and_then(|requested|
+                self.camera_modes.iter().position(|mode| mode.format == requested));
             Ok(())
         });
         if let Err(error) = &result {
@@ -4857,18 +5287,34 @@ impl DperMeasureApp {
         }
     }
 
+    fn live_camera_source(&self) -> &'static str {
+        if self.active_device_id.starts_with(camera::ANDROID_USB_ID_PREFIX) {
+            "Flux smartphone USB"
+        } else if self.active_device_id.starts_with(camera::LUMIX_USB_ID_PREFIX) {
+            "Flux Lumix USB"
+        } else {
+            "Flux caméra"
+        }
+    }
+
     fn activate_camera(&mut self, ctx: &egui::Context, task: CameraTask, name: String, device_id: String,
         format: nokhwa::utils::CameraFormat, modes: Vec<camera::CameraMode>) {
+        self.clear_android_zoom_label();
         let first_frame = task.take_latest_frame();
         if let Some(index) = self.cameras.iter().position(|(_, _, id)| id == &device_id) {
             self.selected_camera = index;
+            if !self.camera_matches_source_kind(&name, &device_id) {
+                self.camera_source_kind = camera::SourceKind::suggest(&name, &device_id);
+            }
         }
-        self.selected_camera_mode = modes.iter().position(|mode| mode.format == format);
         self.camera_modes = modes;
         self.camera_modes_camera = Some(device_id.clone());
         self.camera_controls.clear();
         self.camera_controls_camera = None;
-        self.camera_frame_rate = format.frame_rate();
+        self.pending_autofocus = None;
+        self.autofocus_status = None;
+        self.camera_frame_rate = first_frame.as_ref()
+            .map_or(format.frame_rate(), |frame| frame.frame_rate);
         self.live_alignment = alignment::AlignmentState::Unknown;
         self.live_alignment_assessment = None;
         self.active_device = name;
@@ -4889,11 +5335,22 @@ impl DperMeasureApp {
         self.calibration_history.clear();
         if let Some(frame) = first_frame {
             self.set_image(ctx, ImageData {
-                width: frame.width, height: frame.height, rgb: frame.rgb, source: "Flux USB direct".into(),
+                width: frame.width, height: frame.height, rgb: frame.rgb, source: self.live_camera_source().into(),
             }, false);
         }
-        self.message = format!("Flux USB UVC actif : {} × {} · {} i/s · {:?}.",
-            format.width(), format.height(), format.frame_rate(), format.format());
+        self.message = if self.active_device_id.starts_with(camera::ANDROID_USB_ID_PREFIX) {
+            format!("Flux smartphone USB actif : {} × {} · {} i/s demandées · H.264.",
+                format.width(), format.height(), format.frame_rate())
+        } else if self.active_device_id.starts_with(camera::LUMIX_USB_ID_PREFIX) {
+            format!("Flux Lumix USB actif : {} × {} · {} i/s demandées · Live View JPEG.",
+                format.width(), format.height(), format.frame_rate())
+        } else {
+            format!("Flux caméra actif : {} × {} · {} i/s · {:?}.",
+                format.width(), format.height(), format.frame_rate(), format.format())
+        };
+        if self.camera_frame_rate != format.frame_rate() {
+            self.message.push_str(&format!(" Cadence au démarrage : environ {} i/s.", self.camera_frame_rate));
+        }
     }
 
     fn control_mcp_stream(&mut self, action: &str, expected_revision: Option<u64>) -> Result<(), String> {
@@ -4906,17 +5363,7 @@ impl DperMeasureApp {
                 if self.image.is_none() { return Err("Aucune image disponible à figer.".into()); }
                 self.freeze_capture();
             }
-            "resume" => {
-                if !self.running { return Err("Aucun flux caméra à reprendre.".into()); }
-                if !self.paused { return Err("Le flux caméra est déjà en direct.".into()); }
-                if !self.pending.is_empty() || self.point_edit.is_some() || self.calibration_mode {
-                    return Err("Terminez ou annulez l'action en cours avant de reprendre le flux.".into());
-                }
-                if !self.session_saved && !self.measurements.is_empty() {
-                    return Err("Enregistrez le contexte avant la reprise : les mesures liées à l'image seraient effacées.".into());
-                }
-                self.toggle_stream_pause();
-            }
+            "resume" => self.resume_stream(false)?,
             "stop" => {
                 if let Some(pending) = self.pending_camera.take() {
                     if let Some(reply) = pending.reply { let _ = reply.send(Err("Ouverture caméra annulée.".into())); }
@@ -4960,6 +5407,7 @@ impl DperMeasureApp {
                 self.mode = match normalized.as_str() {
                     "distance" => Tool::Distance,
                     "polyline" => Tool::Polyline,
+                    "spline" => Tool::Spline,
                     "angle" => Tool::Angle,
                     "circle" => Tool::Circle,
                     "rectangle" => Tool::Rectangle,
@@ -4971,13 +5419,12 @@ impl DperMeasureApp {
                     "arc" => Tool::Arc,
                     "coordinate" => Tool::Coordinate,
                     "object_count" | "count_objects" | "object-count" => Tool::ObjectCount,
-                    _ => return Err("Outil invalide : distance, polyline, angle, circle, rectangle, polygon, point_line_distance, parallel_distance, circle_fit, ellipse, arc, coordinate, object_count ou select.".into()),
+                    _ => return Err("Outil invalide : distance, polyline, spline, angle, circle, rectangle, polygon, point_line_distance, parallel_distance, circle_fit, ellipse, arc, coordinate, object_count ou select.".into()),
                 };
                 self.selection_mode = false;
                 self.drawing_variant = drawing_variants::DrawingVariant::for_tool(self.mode);
                 self.pan_mode = false;
-                self.annotation_mode = false;
-                self.annotation_points.clear();
+                self.discard_annotation_draft();
             }
         }
         if let Some(value) = show_grid { self.show_alignment_grid = value; }
@@ -5002,9 +5449,8 @@ impl DperMeasureApp {
             return Err("Terminez ou annulez l'action de mesure avant de préparer le rapport.".into());
         }
         if self.running && !self.paused { self.freeze_capture(); }
-        let folder = requested_folder.map(Path::to_path_buf).or_else(|| self.image.as_ref()
-            .and_then(|image| Path::new(&image.source).is_file().then(|| Path::new(&image.source).parent().map(Path::to_path_buf)).flatten()))
-            .unwrap_or_else(|| self.directory.clone());
+        let folder = requested_folder.map(Path::to_path_buf)
+            .unwrap_or_else(|| self.session_directory().to_path_buf());
         let dialog = folder_export::Dialog::new(ctx, folder.clone(), self.current_export_image());
         let items = dialog.rows.iter().map(|row| {
             let mut calibrations = row.session.calibrations.clone();
@@ -5048,9 +5494,8 @@ impl DperMeasureApp {
             "pptx" => ("pptx", "PowerPoint"),
             _ => return Err("Format invalide : choisissez pdf ou pptx.".into()),
         };
-        let folder = args.folder.as_deref().map(PathBuf::from).or_else(|| self.image.as_ref()
-            .and_then(|image| Path::new(&image.source).is_file().then(|| Path::new(&image.source).parent().map(Path::to_path_buf)).flatten()))
-            .unwrap_or_else(|| self.directory.clone());
+        let folder = args.folder.as_deref().map(PathBuf::from)
+            .unwrap_or_else(|| self.session_directory().to_path_buf());
         let mut dialog = folder_export::Dialog::new(ctx, folder.clone(), self.current_export_image());
         if let Some(keys) = args.selected_image_keys.as_ref() {
             for row in &mut dialog.rows {
@@ -5282,13 +5727,10 @@ impl DperMeasureApp {
             self.message = "Terminez ou annulez le tracé en cours avant l'export.".into();
             return;
         }
-        let folder = self.image.as_ref()
-            .and_then(|image| {
-                let source = Path::new(&image.source);
-                source.is_file().then(|| source.parent().map(Path::to_path_buf)).flatten()
-            })
-            .unwrap_or_else(|| self.directory.clone());
-        let mut dialog = folder_export::Dialog::new(ctx, folder, self.current_export_image());
+        let folder = self.session_directory();
+        let folder = if part_identity::validate_document_folder(folder).is_ok() { folder }
+            else { &self.directory };
+        let mut dialog = folder_export::Dialog::new(ctx, folder.to_path_buf(), self.current_export_image());
         if dialog.preferences.title.trim().is_empty() {
             let folder = dialog.folder.file_name().and_then(|name| name.to_str()).unwrap_or("DPER_Measure");
             dialog.preferences.title = format!("{folder} — rapport DPER_Measure");
@@ -5298,6 +5740,10 @@ impl DperMeasureApp {
 
     fn export_folder_report(&mut self, format: FolderExportFormat) {
         let Some(dialog) = self.export_dialog.as_ref() else { return; };
+        if let Err(error) = part_identity::validate_document_folder(&dialog.folder) {
+            self.message = error;
+            return;
+        }
         if matches!(format, FolderExportFormat::BatchCsv | FolderExportFormat::BatchXlsx) {
             let (bytes, extension, filter_name, default_suffix, format_label) = match format {
                 FolderExportFormat::BatchCsv => (
@@ -5316,6 +5762,10 @@ impl DperMeasureApp {
             let default_name = format!("{folder_name}_{default_suffix}");
             let Some(mut path) = rfd::FileDialog::new().set_directory(&dialog.folder)
                 .set_file_name(&default_name).add_filter(filter_name, &[extension]).save_file() else { return; };
+            if let Err(error) = part_identity::validate_document_folder(path.parent().unwrap_or(&dialog.folder)) {
+                self.message = error;
+                return;
+            }
             if path.extension().and_then(|extension| extension.to_str())
                 .is_none_or(|value| !value.eq_ignore_ascii_case(extension))
             { path.set_extension(extension); }
@@ -5374,6 +5824,10 @@ impl DperMeasureApp {
         let default_name = format!("{}.{}", if safe_title.is_empty() { "rapport_dossier" } else { &safe_title }, extension);
         let Some(mut path) = rfd::FileDialog::new().set_directory(&dialog.folder)
             .set_file_name(&default_name).add_filter(filter_name, &[extension]).save_file() else { return; };
+        if let Err(error) = part_identity::validate_document_folder(path.parent().unwrap_or(&dialog.folder)) {
+            self.message = error;
+            return;
+        }
         if path.extension().and_then(|ext| ext.to_str()).is_none_or(|ext| !ext.eq_ignore_ascii_case(extension)) {
             path.set_extension(extension);
         }
@@ -5791,7 +6245,10 @@ impl DperMeasureApp {
         if choose_folder {
             let current = self.current_export_image();
             if let Some(dialog) = self.export_dialog.as_mut() {
-                dialog.choose_folder(ctx, current);
+                if let Err(error) = dialog.choose_folder(ctx, current) {
+                    self.message = error;
+                    return;
+                }
                 if dialog.preferences.title.trim().is_empty() {
                     let folder = dialog.folder.file_name().and_then(|name| name.to_str()).unwrap_or("DPER_Measure");
                     dialog.preferences.title = format!("{folder} — rapport DPER_Measure");
@@ -5812,23 +6269,7 @@ impl DperMeasureApp {
     }
 
     fn save_project(&mut self) {
-        if !self.pending.is_empty() {
-            self.message = "Terminez ou annulez le tracé en cours avant d'enregistrer le projet.".into();
-            return;
-        }
-        let Some(mut project_path) = rfd::FileDialog::new()
-            .set_file_name("inspection.dperproj")
-            .add_filter("Projet DPER_MEASURE", &["dperproj"])
-            .save_file() else { return; };
-        if project_path.extension().and_then(|ext| ext.to_str())
-            .is_none_or(|ext| !ext.eq_ignore_ascii_case("dperproj"))
-        {
-            project_path.set_extension("dperproj");
-        }
-        match self.save_project_to_path(&project_path, true) {
-            Ok(path) => self.message = format!("Projet enregistré avec sa capture source : {path}"),
-            Err(error) => self.message = format!("Erreur d'enregistrement du projet : {error}"),
-        }
+        self.save_project_with_result();
     }
 
     fn save_project_to_path(&mut self, requested_path: &Path, overwrite: bool) -> Result<String, String> {
@@ -5917,12 +6358,13 @@ impl DperMeasureApp {
         }
         self.reference_document = live_reference;
         self.session_saved = true;
+        self.use_project_directory(&project_path);
         self.message = format!("Projet enregistré avec sa capture source : {}", project_path.display());
         Ok(project_path.to_string_lossy().into_owned())
     }
 
     fn open_project(&mut self, ctx: &egui::Context) {
-        let Some(project_path) = rfd::FileDialog::new()
+        let Some(project_path) = self.document_file_dialog()
             .add_filter("Projet DPER_MEASURE ou export JSON", &["dperproj", "json"])
             .pick_file() else { return; };
         if let Err(error) = self.open_project_path(ctx, &project_path) { self.message = error; }
@@ -5930,7 +6372,7 @@ impl DperMeasureApp {
 
     fn start_project_search(&mut self) {
         self.project_search = Some(ProjectSearchWindow {
-            root: self.directory.clone(), query: String::new(), results: Vec::new(),
+            root: self.session_directory().to_path_buf(), query: String::new(), results: Vec::new(),
             lot: String::new(), part: String::new(), observations: Default::default(), delivery: Default::default(),
             note: "Choisissez un dossier racine puis lancez la recherche.".into(),
         });
@@ -6242,6 +6684,7 @@ impl DperMeasureApp {
         self.calibration_mode = false;
         self.clear_pending();
         self.session_saved = true;
+        self.use_project_directory(project_path);
         self.message = format!("Projet rouvert : {} mesure(s), capture {}",self.measurements.len(),self.capture_id);
         Ok(())
     }
@@ -6336,63 +6779,18 @@ impl DperMeasureApp {
 
 
 
-    fn render_annotation_targets(&self, painter: &egui::Painter, image_rect: Rect, w: f32, h: f32) {
-        let mut occupied = Vec::<Rect>::new();
-        for measurement in &self.measurements {
-            if let Some(label_rect) = self.measurement_label_card_rect(painter, image_rect, w, h, measurement) {
-                occupied.push(label_rect.expand(3.0));
-            }
-            let source_points = geometry::sampled_curve(measurement.kind, &measurement.points, 96)
-                .unwrap_or_else(|| measurement.points.clone());
-            let points = source_points.iter()
-                .map(|point| Self::point_to_screen(*point, image_rect, w, h))
-                .collect::<Vec<_>>();
-            for segment in points.windows(2) {
-                occupied.push(Rect::from_two_pos(segment[0], segment[1]).expand(5.0));
-            }
+    fn render_annotation_targets(&self, painter: &egui::Painter, image_rect: Rect, w: f32, h: f32,
+        hover: Option<Pos2>) {
+        let visuals = self.annotation_visuals(painter, image_rect, w, h);
+        if self.annotation_badge_drag.as_ref().is_some_and(|drag| drag.preview.is_some()) {
+            painter.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if hover.is_some_and(|pointer| visuals.iter().any(|visual|
+            visual.badge.is_some_and(|badge| badge.contains(pointer))))
+        {
+            painter.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
-
-        for (index, annotation) in self.annotations.iter().enumerate() {
-            let anchor = match &annotation.target {
-                AnnotationTarget::Measurement { measurement_id } => self.measurements.iter()
-                    .find(|measurement| measurement.id == *measurement_id)
-                    .and_then(|measurement| {
-                        if measurement.points.is_empty() { return None; }
-                        let count = measurement.points.len() as f64;
-                        Some(Point {
-                            x: measurement.points.iter().map(|point| point.x).sum::<f64>() / count,
-                            y: measurement.points.iter().map(|point| point.y).sum::<f64>() / count,
-                        })
-                    }),
-                AnnotationTarget::Point { point } => Some(*point),
-                AnnotationTarget::Zone { first, second } => Some(Point {
-                    x: (first.x + second.x) * 0.5,
-                    y: (first.y + second.y) * 0.5,
-                }),
-            };
-            let Some(anchor) = anchor else { continue; };
-            let target = Self::point_to_screen(anchor, image_rect, w, h);
-            if !image_rect.contains(target) { continue; }
+        for AnnotationVisual { index, target, badge, .. } in visuals {
             let color = annotation_color(index);
-
-            let badge_size = Vec2::new(30.0, 20.0);
-            let mut badge = None;
-            'rings: for radius in [16.0_f32, 26.0, 38.0, 52.0, 68.0, 88.0] {
-                for direction in 0..16 {
-                    let angle = direction as f32 * std::f32::consts::TAU / 16.0;
-                    let center = target + Vec2::new(angle.cos(), angle.sin()) * radius;
-                    let candidate = Rect::from_center_size(center, badge_size);
-                    if candidate.left() < image_rect.left() || candidate.right() > image_rect.right()
-                        || candidate.top() < image_rect.top() || candidate.bottom() > image_rect.bottom()
-                        || occupied.iter().any(|rect| rect.intersects(candidate))
-                    {
-                        continue;
-                    }
-                    badge = Some(candidate);
-                    break 'rings;
-                }
-            }
-
             if let Some(badge_rect) = badge {
                 let badge_center = badge_rect.center();
                 painter.line_segment([target, badge_center], Stroke::new(3.2,
@@ -6405,7 +6803,6 @@ impl DperMeasureApp {
                     egui::StrokeKind::Outside);
                 painter.text(badge_center, Align2::CENTER_CENTER, format!("A{}", index + 1),
                     FontId::proportional(9.0), Color32::WHITE);
-                occupied.push(badge_rect.expand(3.0));
             } else {
                 // The note remains readable in the side panel when the image has no free label space.
                 painter.circle_stroke(target, 5.0, Stroke::new(1.5, color));
@@ -6555,7 +6952,12 @@ impl DperMeasureApp {
                     if canvas_icon_button(ui,"",false,UiIcon::Undo).on_hover_text("Annuler").clicked() { self.undo_current_action(); }
                     if canvas_icon_button(ui,"",false,UiIcon::Redo).on_hover_text("Rétablir").clicked() { self.redo_current_action(); }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                        if canvas_icon_button(ui,"",false,UiIcon::Camera).on_hover_text("Capturer une photo PNG").clicked() { self.capture_photo(); }
+                        let lumix_photo = self.lumix_photo_available() && !self.paused;
+                        let photo_help = if lumix_photo { "Prendre une photo originale avec le Lumix" }
+                            else { "Capturer une photo PNG" };
+                        if canvas_icon_button(ui, "", false, UiIcon::Camera).on_hover_text(photo_help).clicked() {
+                            if lumix_photo { self.capture_lumix_photo(); } else { self.capture_photo(); }
+                        }
                     });
                 });
                 if self.image.is_some() && !self.calibration_mode {
@@ -6748,7 +7150,7 @@ impl DperMeasureApp {
             self.cancel_selection_gesture();
         }
         if !canvas_action_owns_input && !live_source_edit && self.selection_mode && !self.annotation_mode && !self.calibration_mode
-            && response.double_clicked_by(PointerButton::Primary) {
+            && self.selected_annotations.is_empty() && response.double_clicked_by(PointerButton::Primary) {
             if let Some(id) = response.interact_pointer_pos()
                 .and_then(|mouse| self.measurement_label_at(mouse, image_rect, w, h, &paint)
                     .or_else(|| self.measurement_at(mouse, image_rect, w, h, &paint)
@@ -6767,7 +7169,7 @@ impl DperMeasureApp {
                         let py = (mouse.y - image_rect.top()) / image_rect.height() * h;
                         self.handle_annotation_click(Point { x: px as f64, y: py as f64 });
                         focus_annotation_editor = true;
-                    } else {
+                    } else if !self.finish_spline_at(mouse, image_rect, w, h) {
                         let px = (mouse.x - image_rect.left()) / image_rect.width() * w;
                         let py = (mouse.y - image_rect.top()) / image_rect.height() * h;
                         self.on_click(Point {x:px as f64,y:py as f64});
@@ -6801,14 +7203,21 @@ impl DperMeasureApp {
             paint.galley(badge.min+Vec2::new(6.0,3.0),text,Color32::WHITE);
         }
         self.paint_inspection_evidence(&paint, image_rect, w, h);
-        self.render_annotation_targets(&paint, image_rect, w, h);
+        let badge_hover = response.hover_pos().filter(|_| self.selection_mode && self.image_is_editable()
+            && !self.pan_mode && !self.annotation_mode && !self.calibration_mode
+            && !canvas_action_owns_input && !live_source_edit);
+        self.render_annotation_targets(&paint, image_rect, w, h, badge_hover);
         if self.annotation_mode {
             let hover = response.hover_pos().filter(|_| !self.pan_mode && !canvas_action_owns_input);
             self.paint_annotation_draft(&paint, viewport, image_rect, w, h, hover, focus_annotation_editor);
         }
         self.paint_pattern_preview(&paint, image_rect, w, h);
         self.paint_numeric_resize_preview(&paint, image_rect, w, h);
-        if !self.pending.is_empty() {
+        let draft_hover = response.hover_pos().filter(|_| !self.pan_mode
+            && !self.selection_mode && !self.annotation_mode && !canvas_action_owns_input);
+        if !self.pending.is_empty()
+            && !self.paint_live_drawing_draft(&paint, image_rect, w, h, draft_hover)
+        {
             let (draft_kind, draft_points) = if self.calibration_mode {
                 (self.calibration_type.preview_tool(), self.pending.clone())
             } else {
@@ -6877,7 +7286,8 @@ impl DperMeasureApp {
             input.key_pressed(egui::Key::Delete),
         ));
         let registration_escape_handled = self.registration_photo_pick_escape(ctx);
-        if self.export_dialog.is_none() && !self.confirm_close_image && self.numeric_resize_dialog.is_none() {
+        if self.export_dialog.is_none() && !self.confirm_close_image && self.confirm_resume_stream.is_none()
+            && self.numeric_resize_dialog.is_none() {
             if escape_pressed && !registration_escape_handled && !self.registration_photo_pick_owns_frame()
                 && (!wants_keyboard || self.point_edit.is_some() || self.annotation_mode) {
                 self.escape_active_mode();
@@ -6906,8 +7316,10 @@ impl eframe::App for DperMeasureApp {
             self.display_correction_drag_active = false;
         }
         self.handle_workspace_shortcuts(ctx);
+        self.poll_lumix_photo(ctx);
+        self.poll_autofocus(ctx);
         self.poll_camera(ctx);
-        self.poll_capture_timer(ctx);
+        self.poll_capture_timer();
         self.poll_time_lapse();
         self.handle_mcp_requests(ctx);
         self.invalidate_changed_drawing_dependencies();
@@ -6933,8 +7345,8 @@ impl eframe::App for DperMeasureApp {
             self.part_editor_window(ctx);
             self.rectification_window(ctx);
             self.uncertainty_budget_window(ctx);
-            self.camera_controls_window(ctx);
             self.show_close_image_dialog(ctx);
+            self.show_resume_stream_dialog(ctx);
             self.patterns_window(ctx);
         }
         self.numeric_resize_window(ctx);

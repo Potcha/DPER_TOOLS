@@ -65,43 +65,41 @@ impl DperMeasureApp {
 
         egui::TopBottomPanel::top("toolbar")
             .min_height(UiTokens::HEADER_HEIGHT)
-            .frame(egui::Frame::new().fill(UiTokens::NAVY_900)
-                .inner_margin(egui::Margin::symmetric(14, 9)))
+            .frame(egui::Frame::new().fill(Color32::from_rgb(15, 23, 35))
+                .inner_margin(egui::Margin::symmetric(14, 5)))
             .show(ctx, |ui| {
-                egui::ScrollArea::horizontal().id_salt("work-ribbon-tabs")
-                    .auto_shrink([false, true]).show(ui, |ui| {
                 if self.registration_photo_pick_owns_frame() || self.numeric_resize_dialog.is_some() { ui.disable(); }
-                ui.horizontal(|ui| {
-                    ui.horizontal(|ui| {
-                        brand_mark(ui);
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new("DPER_MEASURE").size(20.0).strong().color(Color32::WHITE));
-                            ui.label(egui::RichText::new("Microscope & métrologie").size(11.5)
-                                .color(Color32::from_rgb(181, 207, 230)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui_widgets::navigation_menu_button(
+                        ui, "Aide", UiIcon::Help, self.active_ribbon_tab == RibbonTab::Help, false,
+                    ).clicked() {
+                        self.active_ribbon_tab = RibbonTab::Help;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        egui::ScrollArea::horizontal().id_salt("work-ribbon-tabs")
+                            .auto_shrink([false, true]).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.horizontal(|ui| {
+                                    brand_mark(ui);
+                                    ui.vertical(|ui| {
+                                        ui.label(egui::RichText::new("DPER Measure").size(15.0).strong().color(Color32::WHITE));
+                                    });
+                                });
+                                ui.add_space(13.0);
+                                for (tab, label, icon) in RibbonTab::SCROLLABLE {
+                                    let response = ui_widgets::navigation_tab_button(
+                                        ui, label, &tab_icon_sheet, icon.uv(), self.active_ribbon_tab == tab,
+                                    );
+                                    if response.clicked() {
+                                        self.active_ribbon_tab = tab;
+                                        if matches!(tab, RibbonTab::Measurements | RibbonTab::Inspection) {
+                                            self.right_panel_annotations = false;
+                                        }
+                                    }
+                                }
+                            });
                         });
                     });
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    for (tab, label, icon) in RibbonTab::ALL {
-                        let response = ui_widgets::navigation_tab_button(
-                            ui,
-                            label,
-                            &tab_icon_sheet,
-                            icon.uv(),
-                            self.active_ribbon_tab == tab,
-                        );
-                        if response.clicked() {
-                            self.active_ribbon_tab = tab;
-                            match tab {
-                                RibbonTab::Measurements | RibbonTab::Inspection => {
-                                    self.right_panel_annotations = false;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                });
                 });
             });
         display_correction_changed |= self.command_ribbon_ui(ctx);
@@ -115,8 +113,8 @@ impl DperMeasureApp {
         ];
         let current_step = workflow_current_step.min(steps.len().saturating_sub(1));
         egui::TopBottomPanel::top("workflow-guide")
-            .exact_height(86.0)
-            .frame(egui::Frame::new().fill(Color32::from_rgb(225, 234, 243))
+            .exact_height(51.0)
+            .frame(egui::Frame::new().fill(Color32::from_rgb(233, 237, 241))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(190, 207, 223)))
                 .inner_margin(egui::Margin::symmetric(14, 3)))
             .show(ctx, |ui| {
@@ -132,7 +130,7 @@ impl DperMeasureApp {
                 let side_inset = 105.0_f32.min(guide.width() * 0.12);
                 let first_x = guide.left() + side_inset;
                 let last_x = guide.right() - side_inset;
-                let node_y = guide.top() + 25.0;
+                let node_y = guide.top() + 12.0;
                 let centers = (0..step_count).map(|index| {
                     let t = index as f32 / (step_count.saturating_sub(1).max(1) as f32);
                     Pos2::new(first_x + (last_x - first_x) * t, node_y)
@@ -196,7 +194,7 @@ impl DperMeasureApp {
                     }
                     let label_font = ui_widgets::font(11.0, current);
                     let label_galley = painter.layout_no_wrap((*label).to_owned(), label_font.clone(), label_color);
-                    let label_center = Pos2::new(center.x, node_y + 24.0);
+                    let label_center = Pos2::new(center.x, node_y + 19.0);
                     let label_bounds = Rect::from_center_size(label_center,
                         Vec2::new(label_galley.size().x + 18.0, 20.0));
                     if current {
@@ -210,11 +208,6 @@ impl DperMeasureApp {
                     painter.with_clip_rect(step_rect).galley(
                         Pos2::new(center.x - label_galley.size().x * 0.5, label_center.y - label_galley.size().y * 0.5),
                         label_galley, label_color);
-                    if *optional {
-                        painter.with_clip_rect(step_rect).text(Pos2::new(center.x, node_y + 37.0),
-                            egui::Align2::CENTER_TOP, "facultatif", ui_widgets::font(9.0, false),
-                            Color32::from_rgb(113, 135, 157));
-                    }
                     if index == 0 {
                         egui::Popup::menu(&step_response).show(|ui| {
                             let section_width = ui.painter()
