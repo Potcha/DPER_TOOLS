@@ -1,6 +1,39 @@
 //! Real pointer input against the recovered original workflow timeline.
 use super::*;
 
+#[test]
+fn session_folder_follows_project_and_receives_png_capture() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let mut app = DperMeasureApp::new_with_services(ctx.clone(), false);
+    assert_eq!(app.session_directory(), app.directory);
+
+    let legacy: Settings = serde_json::from_str(r#"{"calibrations":[]}"#).unwrap();
+    assert!(legacy.default_document_directory.is_none());
+    let default_folder = root.path().join("Documents par défaut");
+    app.settings.default_document_directory = Some(default_folder.clone());
+    let persisted: Settings = serde_json::from_str(&serde_json::to_string(&app.settings).unwrap()).unwrap();
+    assert_eq!(persisted.default_document_directory.as_deref(), Some(default_folder.as_path()));
+    assert_eq!(app.session_directory(), default_folder);
+
+    app.image = Some(ImageData { width: 100, height: 100, rgb: vec![128; 30_000], source: "Flux USB direct".into() });
+    let project_folder = root.path().join("Projet A");
+    let project = project_folder.join("inspection.dperproj");
+    app.save_project_to_path(&project, false).unwrap();
+    assert_eq!(app.session_directory(), project_folder);
+
+    app.session_directory = None;
+    app.open_project_path(&ctx, &project).unwrap();
+    assert_eq!(app.session_directory(), project_folder);
+
+    app.save_chosen_photo(app.session_directory().join("dper_measure_recette.png"));
+    let capture_count = fs::read_dir(&project_folder).unwrap().filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("dper_measure_"))
+        .count();
+    assert_eq!(capture_count, 1, "{}", app.message);
+    assert_eq!(app.default_document_directory(), default_folder);
+}
+
 struct WorkflowFixture {
     app: DperMeasureApp,
     ctx: egui::Context,
@@ -9,6 +42,7 @@ struct WorkflowFixture {
     source: Option<PathBuf>,
     registration_editor: bool,
     workspace_ui: bool,
+    width: f32,
 }
 
 impl WorkflowFixture {
@@ -21,7 +55,8 @@ impl WorkflowFixture {
         app.mode = Tool::Coordinate;
         app.selection_mode = true;
         app.right_panel_annotations = true;
-        let mut result = Self { app, ctx, shapes: Vec::new(), time: 0.0, source: None, registration_editor: false, workspace_ui: false };
+        let mut result = Self { app, ctx, shapes: Vec::new(), time: 0.0, source: None,
+            registration_editor: false, workspace_ui: false, width: 1672.0 };
         result.settle();
         result
     }
@@ -32,7 +67,7 @@ impl WorkflowFixture {
         let registration_editor = self.registration_editor;
         let workspace_ui = self.workspace_ui;
         self.shapes = self.ctx.run(egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1672.0, 1100.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(self.width, 1100.0))),
             time: Some(self.time), focused: true, events, ..Default::default()
         }, |ctx| {
             app.begin_registration_photo_pick_frame(ctx);
@@ -183,6 +218,62 @@ fn llt_man_005_annotation_session_interactions() {
 }
 
 #[test]
+fn spline_click_finishes_open_along_the_curve_and_closes_at_the_first_point() {
+    let mut f = WorkflowFixture::new();
+    f.workspace_ui = true;
+    f.app.right_panel_annotations = false;
+    f.app.refresh_display_texture(&f.ctx);
+    f.app.assess_current_quality();
+    f.app.quality_assessment.as_mut().unwrap().is_exploitable = true;
+    f.app.mm_per_pixel = Some(0.1);
+    f.app.choose_measurement_tool(Tool::Spline);
+    f.settle();
+
+    let viewport = f.ctx.data(|data| data.get_temp::<Rect>(
+        egui::Id::new("measurement-canvas-viewport"))).unwrap();
+    let image_rect = Rect::from_center_size(viewport.center(),
+        Vec2::splat(viewport.width().min(viewport.height())));
+    let screen = |point| DperMeasureApp::point_to_screen(point, image_rect, 100.0, 100.0);
+    for point in [Point { x: 20.0, y: 35.0 }, Point { x: 45.0, y: 60.0 }, Point { x: 75.0, y: 30.0 }] {
+        f.click(screen(point));
+    }
+    let points = f.app.pending.clone();
+    assert_eq!(points.len(), 3);
+    assert!(f.app.measurements.is_empty());
+
+    let curve = geometry::sampled_curve(Tool::Spline, &points, 192).unwrap();
+    f.click(screen(curve[24]));
+    assert!(f.app.pending.is_empty());
+    assert_eq!(f.app.measurements.len(), 1);
+    let measurement = &f.app.measurements[0];
+    assert_eq!(measurement.points, points);
+    assert!(geometry::result(measurement).ends_with(" mm"));
+    let open_length = geometry::spline_length(measurement, true).unwrap();
+
+    for &point in &points {
+        f.click(screen(point));
+    }
+    f.frame(vec![egui::Event::PointerMoved(screen(points[0]))]);
+    assert_eq!(f.app.pending.len(), 3);
+    let mut closing_points = points.clone();
+    closing_points.push(points[0]);
+    let closed_preview = geometry::sampled_curve(Tool::Spline, &closing_points, 192).unwrap();
+    let middle_of_closing_span = screen(closed_preview[160]);
+    assert!(f.shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::LineSegment { points, stroke } if stroke.color == measurement_graphics::CYAN =>
+            DperMeasureApp::distance_to_segment(middle_of_closing_span, points[0], points[1]) <= 5.0,
+        _ => false,
+    }));
+    f.click(screen(points[0]));
+    assert!(f.app.pending.is_empty());
+    assert_eq!(f.app.measurements.len(), 2);
+    let closed = &f.app.measurements[1];
+    assert!(geometry::spline_is_closed(&closed.points));
+    assert_eq!(&closed.points[..3], points.as_slice());
+    assert!(geometry::spline_length(closed, true).unwrap() > open_length);
+}
+
+#[test]
 fn mirror_axes_are_validated_and_existing_constructions_remain_dependencies() {
     let mut fixture = WorkflowFixture::new();
     let make_line = |id, label, points, is_construction| -> Measurement {
@@ -276,6 +367,46 @@ fn mirror_preview_tracks_source_drag_and_uses_exact_axis_orientation() {
     f.click_label("OK", false);
     assert_eq!(f.app.measurements[1].points,
         [Point { x: 90.0, y: 12.5 }, Point { x: 60.0, y: 12.5 }]);
+}
+
+#[test]
+fn drawing_drafts_keep_the_anchor_and_follow_the_pointer() {
+    let mut f = WorkflowFixture::new();
+    let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 400.0));
+    let anchor = Point { x: 25.0, y: 25.0 };
+    f.app.pending = vec![anchor];
+
+    use drawing_variants::DrawingVariant as Variant;
+    for variant in [Variant::CircleCenter, Variant::Rectangle2, Variant::Standard(Tool::Polyline),
+        Variant::Standard(Tool::Spline)] {
+        f.app.drawing_variant = variant;
+        for construction in [false, true] {
+            f.app.construction_mode = construction;
+            let color = if construction { Color32::from_rgb(190, 110, 255) } else { measurement_graphics::CYAN };
+            let outline_extent = |hover| {
+                let frame = f.ctx.run(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ctx| {
+                    let painter = ctx.layer_painter(egui::LayerId::background());
+                    assert!(f.app.paint_live_drawing_draft(&painter, rect, 100.0, 100.0, hover));
+                });
+                assert!(frame.shapes.iter().any(|shape| matches!(
+                    &shape.shape, egui::Shape::Circle(dot)
+                        if dot.center == egui::pos2(100.0, 100.0) && dot.stroke.color == color
+                )));
+                let dashes: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::LineSegment { points, stroke } if stroke.color == color => Some(points),
+                    _ => None,
+                }).collect();
+                assert!(dashes.iter().all(|points| points[0].distance(points[1]) <= 9.01));
+                dashes.iter().map(|points| points[0].x.max(points[1].x)).reduce(f32::max)
+            };
+            assert!(outline_extent(None).is_none());
+            let near = outline_extent(Some(egui::pos2(140.0, 125.0))).unwrap();
+            let far = outline_extent(Some(egui::pos2(165.0, 140.0))).unwrap();
+            assert!(far > near);
+        }
+    }
+    assert_eq!(f.app.pending, [anchor]);
+    assert!(f.app.measurements.is_empty());
 }
 
 #[test]
@@ -406,6 +537,26 @@ fn llt_man_004_01_repositioned_copy_matches_confirmation_and_cancel_discards_pre
 
 impl Drop for WorkflowFixture {
     fn drop(&mut self) { if let Some(source) = &self.source { let _ = std::fs::remove_file(source); } }
+}
+
+#[test]
+fn help_tab_and_offline_manual_are_accessible_at_narrow_window_width() {
+    let mut fixture = WorkflowFixture::new();
+    fixture.width = 900.0;
+    fixture.app.image = None;
+    fixture.app.reference_document = None;
+    fixture.settle();
+
+    let help = fixture.labels("Aide")[0];
+    assert!((0.0..fixture.width).contains(&help.x));
+    fixture.click(help);
+    assert!(matches!(fixture.app.active_ribbon_tab, RibbonTab::Help));
+    assert!(!fixture.labels(concat!("DPER_Measure v", env!("CARGO_PKG_VERSION"))).is_empty());
+
+    fixture.click_label("Manuel utilisateur", false);
+    assert!(fixture.app.show_help_manual);
+    assert!(!fixture.labels("Acquérir une image").is_empty());
+    assert!(fixture.app.image.is_none());
 }
 
 #[test]

@@ -2334,10 +2334,10 @@ fn draw_measurement_overlays(
         push_ascii(page, if measurement.is_construction { "[8 5] 0 d\n" } else { "[] 0 d\n" });
         match measurement.kind {
             Tool::ObjectCount => {}
-            Tool::CircleFit | Tool::Ellipse | Tool::Arc => {
+            Tool::CircleFit | Tool::Ellipse | Tool::Arc | Tool::Spline => {
                 if let Some(curve) = geometry::sampled_curve(measurement.kind, &measurement.points, 128) {
                     let curve = curve.iter().map(|point| map_point(*point, image_x, image_y, scale_x, scale_y, source_height)).collect::<Vec<_>>();
-                    draw_polyline(page, &curve, measurement.kind != Tool::Arc);
+                    draw_polyline(page, &curve, matches!(measurement.kind, Tool::CircleFit | Tool::Ellipse));
                 }
                 if measurement.kind == Tool::CircleFit && !measurement.is_construction {
                     if let Some(circle) = geometry::fit_circle(&measurement.points) {

@@ -1,4 +1,19 @@
 //! DPM-85 / LLT-ACQ-004-01.
+
+#[test]
+fn autofocus_reports_the_camera_response_and_clears_the_pending_command() {
+    let ctx = egui::Context::default();
+    let mut app = DperMeasureApp::new_with_services(ctx.clone(), false);
+    let (sender, reply) = std::sync::mpsc::channel();
+    app.pending_autofocus = Some(reply);
+    app.poll_autofocus(&ctx);
+    assert!(app.pending_autofocus.is_some());
+
+    sender.send(Err("Autofocus refusé par le Lumix.".into())).unwrap();
+    app.poll_autofocus(&ctx);
+    assert!(app.pending_autofocus.is_none());
+    assert_eq!(app.autofocus_status.as_deref(), Some("Autofocus refusé par le Lumix."));
+}
 use super::*;
 use nokhwa::utils::KnownCameraControl;
 
@@ -63,15 +78,19 @@ fn mp4_and_png_preserve_control_metadata_and_acquisition_timestamps() {
     assert_eq!(metadata["device_id"], "sim-uvc");
     assert_eq!(metadata["camera_controls"][0]["id"], "Brightness");
     assert_eq!(metadata["frame_rate"], 30);
-    assert_eq!(metadata["frames_written"], 2);
-    assert_eq!(metadata["frame_captured_at_unix_ms"], serde_json::json!([base_ms + 25, base_ms + 125]));
+    assert_eq!(metadata["frames_written"], 4);
+    assert_eq!(metadata["frame_captured_at_unix_ms"],
+        serde_json::json!([base_ms + 25, base_ms + 25, base_ms + 25, base_ms + 125]));
     let probe = |path: &Path| {
         let result = Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=width,height,nb_frames", "-of", "json"]).arg(path).output().unwrap();
+            "-show_entries", "stream=width,height,nb_frames,duration", "-of", "json"]).arg(path).output().unwrap();
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
     };
-    assert_eq!(probe(&video)["streams"][0]["nb_frames"], "2");
+    let video_info = probe(&video);
+    assert_eq!(video_info["streams"][0]["nb_frames"], "4");
+    let duration: f64 = video_info["streams"][0]["duration"].as_str().unwrap().parse().unwrap();
+    assert!((duration - 4.0 / 30.0).abs() < 0.001, "Durée MP4 : {duration} s");
 
     app.start_time_lapse_at(&dir, started, wall);
     let folder = app.timelapse_capture.as_ref().unwrap().folder.clone();

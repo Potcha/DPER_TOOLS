@@ -37,9 +37,29 @@ cargo run --release
 
 Première compilation : téléchargement de dépendances Rust (réseau requis). Si la caméra n'est pas reconnue, utiliser la fonction **Ouvrir image** : toutes les mesures 2D restent disponibles hors ligne.
 
+### Smartphone Android par câble USB
+
+Ce mode utilise la caméra arrière d’un téléphone sous Android 12 ou plus récent. Rendre `adb` et `ffmpeg` accessibles dans `PATH`. La variable `ADB` peut aussi désigner le fichier `adb.exe` des Android SDK Platform-Tools.
+
+Récupérer `scrcpy-server-v4.0` dans la [version officielle de scrcpy 4.0](https://github.com/Genymobile/scrcpy/releases/tag/v4.0). Placer ce fichier à côté de l’exécutable DPER Measure ou définir la variable `DPER_MEASURE_SCRCPY_SERVER` avec son chemin. Relancer DPER Measure après un changement de ces variables.
+
+Brancher un seul téléphone avec un câble de données, déverrouiller l’écran et autoriser le débogage USB sur ce PC. Dans **Caméra → Smartphone**, cliquer sur **Actualiser**, choisir **Smartphone Android (USB)**, puis **Démarrer le flux**. DPER Measure demande à la caméra arrière un flux H.264 4K (3 840 × 2 160) à 30 i/s. S’il ne reçoit aucune image dans ce mode, il essaie le profil Full HD. Les trames tournent de 90° vers la droite avant l’affichage et la capture. La résolution affichée correspond à l’image décodée et tournée (2 160 × 3 840 en 4K). La calibration reste liée au téléphone et à la résolution reçue. La capture USB utilise ADB et peut fonctionner sans la caméra virtuelle de Windows.
+
+Pendant le direct, la jauge **Zoom caméra** envoie les commandes de zoom à scrcpy. Elle affiche le grossissement demandé de ×1 à environ ×3, dans les limites appliquées par Android. Le réglage optique enregistré avec les mesures inclut ce grossissement. Lors de l’enregistrement MP4, DPER Measure conserve la cadence de lecture à partir des instants de réception et maintient la dernière image dans les intervalles où une trame manque.
+
 Pour préparer un installateur Windows x64, installer Inno Setup et lancer `packaging/build-windows-installer.ps1` depuis PowerShell. Le script reprend la version semver de `Cargo.toml`, compile la cible Release et produit `dist/installer/DPER_Measure_Setup_<version>_x64.exe`. L'installateur conserve les données utilisateur lors d'une désinstallation. Il n'existe pas encore de mécanisme de téléchargement ni de vérification des mises à jour.
 
 Pour l'OCR et le rendu des plans PDF, rendre `tesseract`, `pdftotext` et `pdftoppm` accessibles dans `PATH`. Les traitements restent sur le poste; les données de langue Tesseract `fra` et `eng` sont utilisées.
+
+### Panasonic Lumix S5 II par câble USB
+
+Sous Windows x64, placer le fichier `Library/Lmxptpif.dll` du SDK Panasonic à côté de l’exécutable DPER Measure ou définir `DPER_MEASURE_LUMIX_SDK` avec le chemin complet de cette DLL avant de lancer DPER Measure.
+
+Sur le Lumix, sélectionner **PC (Tether)** comme mode USB. Fermer LUMIX Tether pour libérer le boîtier. Dans l’onglet **Caméra**, choisir **Caméra / HDMI** comme type de source, cliquer sur **Actualiser**, sélectionner **Lumix DC-S5M2 (USB)** et démarrer le flux. DPER Measure privilégie le profil Live View le plus défini que le SDK accepte et affiche les dimensions des images JPEG reçues.
+
+Pour une image de mesure haute définition, régler le boîtier en mode photo avec le format JPEG et la taille souhaitée, puis utiliser **Capture → Photo Lumix…**. DPER Measure déclenche le boîtier, enregistre le JPEG reçu sans réencodage et affiche sa définition native. La photo devient l’image de mesure si le contexte peut être remplacé. **Reprendre** revient au Live View. **Photo PNG…** enregistre les pixels de l’image déjà affichée.
+
+L’onglet **Caméra** regroupe la source, l’état du flux et les commandes de prise de vue. Survoler une icône pour afficher sa fonction. En mode photo, le déclencheur récupère le JPEG original du Lumix ou enregistre un PNG pour les autres sources. En mode vidéo, le déclencheur enregistre le flux d’aperçu en MP4 sur le PC. Pendant le Live View Lumix, l’icône de viseur lance l’autofocus. Android gère la mise au point du smartphone USB. Les commandes de résolution et de cadence sont visibles pour les sources dont le pilote propose des formats sélectionnables.
 
 ## Utilisation
 

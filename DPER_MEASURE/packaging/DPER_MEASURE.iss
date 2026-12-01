@@ -12,13 +12,16 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher=DPER
 DefaultDirName={autopf}\DPER_Measure
+DisableDirPage=no
 DefaultGroupName={#AppName}
 UninstallDisplayName={#AppName}
+UninstallDisplayIcon={app}\assets\dper_measure.ico
 ArchitecturesInstallIn64BitMode=x64
 ArchitecturesAllowed=x64
 PrivilegesRequired=admin
 OutputDir=..\dist\installer
 OutputBaseFilename=DPER_Measure_Setup_{#AppVersion}_x64
+SetupIconFile={#PackageRoot}\assets\dper_measure.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -37,10 +40,11 @@ Source: "{#PackageRoot}\dper_measure.exe"; DestDir: "{app}"; Flags: ignoreversio
 Source: "{#PackageRoot}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageRoot}\NOTICE_UTILISATEUR.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageRoot}\assets\demo_calibration_virtuelle.png"; DestDir: "{app}\assets"; Flags: ignoreversion
+Source: "{#PackageRoot}\assets\dper_measure.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\DPER_Measure"; Filename: "{app}\dper_measure.exe"
-Name: "{autodesktop}\DPER_Measure"; Filename: "{app}\dper_measure.exe"; Tasks: desktopicon
+Name: "{group}\DPER_Measure"; Filename: "{app}\dper_measure.exe"; IconFilename: "{app}\assets\dper_measure.ico"
+Name: "{autodesktop}\DPER_Measure"; Filename: "{app}\dper_measure.exe"; IconFilename: "{app}\assets\dper_measure.ico"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\dper_measure.exe"; Description: "Lancer DPER_Measure"; Flags: postinstall nowait skipifsilent

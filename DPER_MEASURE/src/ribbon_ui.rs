@@ -2,15 +2,25 @@
 use super::*;
 use crate::ribbon::{Command as C, Group as G};
 
+const DPER_WEBSITE: &str = "https://www.dper-drone.com/";
+const DOWNLOAD_URL: Option<&str> = option_env!("DPER_MEASURE_DOWNLOAD_URL");
+
+fn camera_button(ui: &mut egui::Ui, icon: UiIcon, label: &str, enabled: bool, active: bool) -> egui::Response {
+    ui_widgets::ribbon_command_button(ui, label, icon, Tone::Secondary, active, enabled, false)
+        .on_disabled_hover_text(label)
+}
+
 #[derive(Clone, Copy)]
 enum Action {
-    RefreshCamera, Stream, CameraSettings, ApplyCameraMode,
-    Photo, Video, TimeLapse, OpenImage, OpenProject, SearchProjects, AssignPart, Save, CloseImage,
+    RefreshCamera, Stream, Autofocus, ApplyCameraMode,
+    Freeze, Photo, LumixPhoto, Video, TimeLapse, OpenImage, OpenProject, SearchProjects, AssignPart, Save, CloseImage,
+    ChooseSessionDirectory, ChooseDefaultDirectory, UseDefaultDirectory,
     StartCalibration, CalibrationMethod(CalibrationType), CancelCalibration, ValidateCalibration,
-    Select, Measure(Tool), Finish, Cancel, Undo, Redo, Delete,
+    Select, Measure(Tool), Finish, Cancel, Undo, Redo, Delete, AlignLine(bool),
     Draw(drawing_variants::DrawingVariant), Construction(bool), Pattern(patterns::PatternKind),
     ImportPlan, Guided, Compare, Comments, Enhance, Image(AdvancedImageAction),
     Report, Export(DataExportFormat), Server,
+    HelpManual, CopyVersion, OpenHelpLink(&'static str),
 }
 
 impl DperMeasureApp {
@@ -24,24 +34,24 @@ impl DperMeasureApp {
         let server = self.mcp_server.as_ref().is_some_and(|server|
             matches!(server.status(), mcp_server::ServerStatus::Running));
         match self.active_ribbon_tab {
-            RibbonTab::Camera => vec![
-                G::new("camera-device", "Caméra", 2, vec![
-                    C::new("camera.refresh", "Actualiser", UiIcon::Refresh, RefreshCamera),
-                    C::new("camera.stream", if self.pending_camera.is_some() { "Ouverture…" }
-                        else if !self.running || self.camera_selection_changed() { "Démarrer le flux" }
-                        else if self.paused { "Reprendre" } else { "Figer" },
-                        UiIcon::Play, Stream).enabled(self.pending_camera.is_none() && (!self.cameras.is_empty() || self.running)),
-                ]),
-                G::new("camera-settings", "Optique et format", 1, vec![
-                    C::new("camera.settings", "Réglages caméra", UiIcon::Settings, CameraSettings)
-                        .enabled(self.running && self.camera_controls_camera.as_deref() == Some(self.active_device_id.as_str())),
-                    C::new("camera.mode.apply", "Appliquer le format", UiIcon::Check, ApplyCameraMode)
-                        .enabled(self.pending_camera.is_none() && !self.camera_modes.is_empty()),
-                ]),
-            ],
+            RibbonTab::Camera => Vec::new(),
             RibbonTab::Capture => vec![
-                G::new("capture-photo", "Photo", 1, vec![C::new("capture.photo", "Photo PNG", UiIcon::Camera, Photo)
-                    .enabled(image || self.running)]),
+                G::new("capture-photo", "Image fixe", 2, {
+                    let mut commands = vec![
+                        C::new("capture.freeze", "Figer", UiIcon::Crosshair, Freeze)
+                            .enabled(image && self.running && !self.paused && acquisition_idle),
+                        C::new("capture.photo", "Photo PNG…", UiIcon::Camera, Photo)
+                            .enabled(image && acquisition_idle && self.capture_timer.is_none()),
+                    ];
+                    if self.lumix_photo_available() {
+                        commands.push(C::new("capture.lumix-photo",
+                            if self.pending_lumix_photo.is_some() { "Transfert…" } else { "Photo Lumix…" },
+                            UiIcon::Camera, LumixPhoto)
+                            .enabled(acquisition_idle && self.capture_timer.is_none()
+                                && self.pending_lumix_photo.is_none() && self.pending_camera.is_none()));
+                    }
+                    commands
+                }),
                 G::new("capture-sequence", "Vidéo et série", 2, vec![
                     C::new("capture.video", if self.video_recording.is_some() { "Arrêter la vidéo" } else { "Vidéo MP4" },
                         UiIcon::Video, Video).enabled(self.running || self.video_recording.is_some()),
@@ -59,6 +69,12 @@ impl DperMeasureApp {
                     C::new("files.part", "Lot et pièce…", UiIcon::Database, AssignPart).enabled(editable),
                     C::new("files.save", "Enregistrer sous…", UiIcon::Save, Save).enabled(editable),
                     C::new("files.close", "Fermer l’image", UiIcon::Close, CloseImage).enabled(image).destructive(),
+                ]),
+                G::new("files-folders", "Dossiers", 2, vec![
+                    C::new("files.folder.session", "Dossier de session…", UiIcon::Folder, ChooseSessionDirectory),
+                    C::new("files.folder.default", "Dossier par défaut…", UiIcon::Settings, ChooseDefaultDirectory),
+                    C::new("files.folder.reset", "Utiliser le dossier par défaut", UiIcon::Refresh, UseDefaultDirectory)
+                        .enabled(self.session_directory.is_some()),
                 ]),
             ],
             RibbonTab::Calibration => {
@@ -99,11 +115,12 @@ impl DperMeasureApp {
                         C::new("measure.delete", "Supprimer la sélection", UiIcon::Close, Delete)
                             .enabled(editable && self.selected_measurement.is_some()).destructive().shortcut("Suppr"),
                     ]),
-                    G::new("measure-distances", "Distances et angles", 2, [
+                    G::new("measure-distances", "Lignes et angles", 4, [
                         ("measure.distance", "Ligne", UiIcon::Distance, V::Line, Some("Lignes")),
+                        ("measure.polyline", "Ligne brisée", UiIcon::Polyline, V::Standard(Tool::Polyline), Some("Lignes")),
+                        ("measure.spline", "Spline", UiIcon::Spline, V::Standard(Tool::Spline), Some("Lignes")),
                         ("measure.angle", "Angle", UiIcon::Angle, V::Standard(Tool::Angle), None),
                         ("measure.midpoint", "Ligne par milieu", UiIcon::Distance, V::MidpointLine, Some("Lignes")),
-                        ("measure.polyline", "Ligne brisée", UiIcon::Polyline, V::Standard(Tool::Polyline), None),
                         ("measure.pointline", "Point-ligne", UiIcon::Distance, V::Standard(Tool::PointLineDistance), None),
                         ("measure.parallel", "Parallèles", UiIcon::Parallel, V::Standard(Tool::ParallelDistance), None),
                     ].into_iter().map(|(id, label, icon, variant, category)| {
@@ -132,6 +149,12 @@ impl DperMeasureApp {
                     ].into_iter().map(|(id, label, icon, variant, category)|
                         C::new(id, label, icon, Draw(variant)).enabled(measure)
                             .selected(!self.selection_mode && self.drawing_variant == variant).category(category)).collect()),
+                    G::new("measure-alignment", "Aligner le trait", 2, vec![
+                        C::new("measure.align.horizontal", "Horizontal", UiIcon::Distance, AlignLine(true))
+                            .enabled(editable && self.selected_line().is_some() && self.pattern_dialog.is_none()),
+                        C::new("measure.align.vertical", "Vertical", UiIcon::Distance, AlignLine(false))
+                            .enabled(editable && self.selected_line().is_some() && self.pattern_dialog.is_none()),
+                    ]),
                     G::new("measure-data", "Coordonnées et comptage", 1, tools(&[
                         ("measure.coordinate", "Coordonnées", UiIcon::Coordinates, Tool::Coordinate),
                         ("measure.count", "Comptage", UiIcon::Crosshair, Tool::ObjectCount),
@@ -199,6 +222,21 @@ impl DperMeasureApp {
             RibbonTab::Automation => vec![G::new("automation-server", "Serveur MCP", 1, vec![
                 C::new("automation.server", if server { "Arrêter le serveur" } else { "Démarrer le serveur" }, UiIcon::Database, Server).selected(server),
             ])],
+            RibbonTab::Help => {
+                let mut commands = vec![
+                    C::new("help.manual", "Manuel utilisateur", UiIcon::Document, HelpManual),
+                    C::new("help.website", "Site DPER", UiIcon::Help, OpenHelpLink(DPER_WEBSITE)),
+                ];
+                if let Some(url) = DOWNLOAD_URL.filter(|url| !url.is_empty()) {
+                    commands.push(C::new("help.download", "Téléchargement", UiIcon::Export, OpenHelpLink(url)));
+                }
+                vec![
+                    G::new("help-resources", "Ressources", 1, commands),
+                    G::new("help-about", "À propos", 1, vec![
+                        C::new("help.version", "Copier la version", UiIcon::Document, CopyVersion),
+                    ]),
+                ]
+            }
         }
     }
 
@@ -206,8 +244,8 @@ impl DperMeasureApp {
         let groups = self.ribbon_groups();
         let mut chosen = None;
         egui::TopBottomPanel::top("command-ribbon")
-            .frame(egui::Frame::new().fill(Color32::from_rgb(17, 35, 54))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(49, 76, 102)))
+            .frame(egui::Frame::new().fill(Color32::from_rgb(33, 40, 49))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(58, 68, 78)))
                 .inner_margin(egui::Margin::symmetric(12, 5)))
             .show(ctx, |ui| {
                 if self.registration_photo_pick_owns_frame() || self.numeric_resize_dialog.is_some() { ui.disable(); }
@@ -217,6 +255,10 @@ impl DperMeasureApp {
                 ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::from_rgb(39, 78, 111);
                 ui.visuals_mut().widgets.active.weak_bg_fill = Color32::from_rgb(0, 112, 171);
                 ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                if self.active_ribbon_tab == RibbonTab::Camera {
+                    chosen = self.camera_console(ui);
+                    return;
+                }
                 if self.active_ribbon_tab == RibbonTab::Calibration && self.calibration_mode {
                     let card_width = if self.calibration_type == CalibrationType::MultiPointXY { 400.0 } else { 240.0 };
                     chosen = crate::ribbon::show_with_inserted_control(ui, &groups, 1, card_width + 7.0, |ui| {
@@ -228,7 +270,181 @@ impl DperMeasureApp {
                 ui.separator();
                 self.ribbon_options(ui);
             });
-        chosen.is_some_and(|action| self.execute_ribbon_action(ctx, action))
+        let changed = chosen.is_some_and(|action| self.execute_ribbon_action(ctx, action));
+        self.help_manual_ui(ctx);
+        changed
+    }
+
+    fn camera_console(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        use Action::*;
+
+        let mut action = None;
+        self.ribbon_options(ui);
+        ui.add_space(5.0);
+        let active = self.running && !self.camera_selection_changed();
+        let lumix = active && self.active_device_id.starts_with(camera::LUMIX_USB_ID_PREFIX);
+        let android = active && self.active_device_id.starts_with(camera::ANDROID_USB_ID_PREFIX);
+        let opening = self.pending_camera.is_some();
+        let recording = self.video_recording.is_some();
+        let idle = !recording && self.timelapse_capture.is_none() && self.capture_timer.is_none()
+            && self.pending_lumix_photo.is_none() && self.pending_autofocus.is_none();
+        let ready = active && !opening && self.image.is_some();
+        let has_device = self.cameras.get(self.selected_camera).is_some();
+        let muted = Color32::from_rgb(159, 182, 202);
+
+        egui::Frame::new().fill(Color32::from_rgb(20, 32, 46))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(50, 68, 86)))
+            .corner_radius(9).inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let (state, color) = if recording {
+                        ("Enregistrement", Color32::from_rgb(255, 133, 145))
+                    } else if opening {
+                        ("Connexion…", muted)
+                    } else if !active {
+                        ("Flux arrêté", muted)
+                    } else if self.paused {
+                        ("Image figée", muted)
+                    } else {
+                        ("En direct", Color32::from_rgb(89, 227, 172))
+                    };
+                    ui.label(egui::RichText::new(state).strong().color(color));
+                    if let Some(image) = self.image.as_ref().filter(|_| active) {
+                        ui.label(egui::RichText::new(format!("{} × {}", image.width, image.height)).color(muted));
+                    }
+                    ui.separator();
+                    if camera_button(ui, UiIcon::Refresh, "Actualiser", !opening, false)
+                        .on_hover_text("Actualiser les périphériques").clicked()
+                    {
+                        action = Some(RefreshCamera);
+                    }
+                    let stream_label = if !active { "Démarrer" } else if self.paused { "Reprendre" } else { "Figer" };
+                    let stream_icon = if active && !self.paused { UiIcon::Crosshair } else { UiIcon::Play };
+                    if camera_button(ui, stream_icon, stream_label, has_device && idle && !opening, !active).clicked() {
+                        action = Some(Stream);
+                    }
+                    ui.separator();
+                    if camera_button(ui, UiIcon::Image, "Mode photo", !recording, !self.camera_video_mode).clicked() {
+                        self.camera_video_mode = false;
+                    }
+                    if camera_button(ui, UiIcon::Video, "Mode vidéo",
+                        !recording, self.camera_video_mode || recording)
+                        .on_hover_text("Enregistrer le flux sur ce PC").clicked()
+                    {
+                        self.camera_video_mode = true;
+                    }
+                    ui.separator();
+                    if self.camera_video_mode || recording {
+                        let label = if recording { "Arrêter" } else { "Vidéo MP4" };
+                        let icon = if recording { UiIcon::Close } else { UiIcon::Video };
+                        let help = if recording { "Arrêter l’enregistrement" } else { "Enregistrer l’aperçu en MP4 sur le PC" };
+                        if camera_button(ui, icon, label, recording || (ready && idle && !self.paused), recording)
+                            .on_hover_text(help).clicked()
+                        {
+                            action = Some(Video);
+                        }
+                    } else {
+                        let label = if self.pending_lumix_photo.is_some() && lumix { "Transfert…" }
+                            else if lumix { "Photo originale…" } else { "Photo PNG…" };
+                        let help = if lumix { "Déclencher le Lumix et transférer le JPEG original" } else { "Capturer une photo PNG" };
+                        if camera_button(ui, UiIcon::Camera, label, ready && idle, false)
+                            .on_hover_text(help).clicked()
+                        {
+                            action = Some(if lumix { LumixPhoto } else { Photo });
+                        }
+                    }
+                    if lumix {
+                        if camera_button(ui, UiIcon::Crosshair, "Autofocus",
+                            ready && idle && !self.paused, self.pending_autofocus.is_some())
+                            .on_hover_text("Déclencher la mise au point du Lumix").clicked()
+                        {
+                            action = Some(Autofocus);
+                        }
+                        if let Some(status) = &self.autofocus_status {
+                            ui.label(egui::RichText::new(status.as_str()).small().color(muted));
+                        }
+                    } else if android {
+                        let enabled = ready && idle && !self.paused && self.session_saved
+                            && !self.has_unfinished_image_action() && !self.mcp_mutation_blocked();
+                        let mut step = self.android_zoom_step;
+                        let response = ui.add_enabled(enabled,
+                            egui::Slider::new(&mut step, 0..=android_usb::MAX_ZOOM_STEP)
+                                .text("Zoom caméra")
+                                .custom_formatter(|value, _| format!("×{:.2}", android_usb::zoom_factor(value.round() as u8)))
+                                .clamping(egui::SliderClamping::Always))
+                            .on_hover_text("Grossissement demandé au téléphone. Android applique la plage de son objectif.")
+                            .on_disabled_hover_text("Reprenez le direct ou terminez l’acquisition en cours.");
+                        if response.changed() {
+                            if let Err(error) = self.set_android_camera_zoom(step) { self.message = error; }
+                        }
+                        ui.label(egui::RichText::new("Mise au point gérée par Android").small().color(muted))
+                            .on_hover_text("Le flux USB scrcpy ne fournit pas de déclenchement autofocus à distance.");
+                    }
+                    if !self.camera_modes.is_empty() {
+                        ui.separator();
+                        if self.camera_format_buttons(ui, has_device && idle && !opening) {
+                            action = Some(ApplyCameraMode);
+                        }
+                    }
+                });
+                if active && !self.camera_controls.is_empty()
+                    && self.camera_controls_camera.as_deref() == Some(self.active_device_id.as_str())
+                {
+                    egui::CollapsingHeader::new("Contrôles du périphérique")
+                        .show(ui, |ui| self.driver_camera_controls(ui, idle && !opening));
+                }
+            });
+        action
+    }
+
+    fn camera_format_buttons(&mut self, ui: &mut egui::Ui, enabled: bool) -> bool {
+        let old = self.selected_camera_mode;
+        let current = old.and_then(|index| self.camera_modes.get(index)).or_else(|| {
+            let image = self.image.as_ref()?;
+            self.camera_modes.iter().find(|mode| {
+                (mode.format.width(), mode.format.height(), mode.format.frame_rate())
+                    == (image.width, image.height, self.camera_frame_rate)
+            })
+        }).unwrap_or(&self.camera_modes[0]).format;
+        let size = (current.width(), current.height());
+
+        let resolution = camera_button(ui, UiIcon::Fit, "Résolution", enabled, false)
+            .on_hover_text("Résolutions proposées par le pilote");
+        raised_menu_popup(&resolution, |ui| {
+            *ui.visuals_mut() = dper_visuals();
+            ui.label("Résolution");
+            ui.selectable_value(&mut self.selected_camera_mode, None, "Automatique");
+            let mut resolutions = BTreeSet::new();
+            for (index, mode) in self.camera_modes.iter().enumerate() {
+                let dimensions = (mode.format.width(), mode.format.height());
+                if resolutions.insert(dimensions) {
+                    let matching_rate = self.camera_modes.iter().position(|candidate| {
+                        (candidate.format.width(), candidate.format.height()) == dimensions
+                            && candidate.format.frame_rate() == current.frame_rate()
+                    });
+                    let label = format!("{} × {}", dimensions.0, dimensions.1);
+                    if ui.selectable_label(old.is_some() && size == dimensions, label).clicked() {
+                        self.selected_camera_mode = Some(matching_rate.unwrap_or(index));
+                    }
+                }
+            }
+        });
+
+        let cadence = camera_button(ui, UiIcon::Clock, "Cadence FPS", enabled, false)
+            .on_hover_text("Cadence FPS et format vidéo");
+        raised_menu_popup(&cadence, |ui| {
+            *ui.visuals_mut() = dper_visuals();
+            ui.label(format!("Cadence · {} × {}", size.0, size.1));
+            for (index, mode) in self.camera_modes.iter().enumerate() {
+                if (mode.format.width(), mode.format.height()) == size
+                    && ui.selectable_label(old == Some(index), &mode.label).clicked()
+                {
+                    self.selected_camera_mode = Some(index);
+                }
+            }
+        });
+        old != self.selected_camera_mode
     }
 
     fn execute_ribbon_action(&mut self, ctx: &egui::Context, action: Action) -> bool {
@@ -238,9 +454,11 @@ impl DperMeasureApp {
             Stream => if self.video_recording.is_some() || self.timelapse_capture.is_some() {
                 self.message = "Arrêtez l’acquisition avant de modifier le flux.".into();
             } else if self.running && !self.camera_selection_changed() { self.toggle_stream_pause(); } else { self.start_camera(); },
-            CameraSettings => self.show_camera_controls = true,
+            Autofocus => self.request_lumix_autofocus(ctx),
             ApplyCameraMode => self.start_camera(),
+            Freeze => self.freeze_capture(),
             Photo => self.capture_photo(),
+            LumixPhoto => self.capture_lumix_photo(),
             Video => if self.video_recording.is_some() {
                 self.message = self.stop_video_recording("terminé").unwrap_or_else(|| "Enregistrement MP4 arrêté.".into());
             } else { self.start_video_recording(); },
@@ -250,11 +468,23 @@ impl DperMeasureApp {
             OpenImage => self.open_image(ctx), OpenProject => self.open_project(ctx),
             SearchProjects => self.start_project_search(), AssignPart => self.start_part_editor(),
             Save => self.save_project(), CloseImage => self.close_loaded_image(),
+            ChooseSessionDirectory => self.choose_session_directory(),
+            ChooseDefaultDirectory => self.choose_default_document_directory(),
+            UseDefaultDirectory => {
+                self.session_directory = None;
+                self.message = format!("Dossier de session : {}", self.session_directory().display());
+            }
             StartCalibration => self.start_calibration_mode(),
             CalibrationMethod(method) => if self.calibration_type != method { self.calibration_type = method; self.clear_pending(); },
             CancelCalibration => self.cancel_calibration_mode(), ValidateCalibration => self.apply_calibration(),
-            Select => { self.freeze_capture(); self.selection_mode = true; self.pan_mode = false; },
+            Select => {
+                self.discard_annotation_draft();
+                self.freeze_capture();
+                self.selection_mode = true;
+                self.pan_mode = false;
+            },
             Measure(tool) => { self.choose_measurement_tool(tool); self.right_panel_annotations = false; },
+            AlignLine(horizontal) => self.align_selected_line(horizontal),
             Draw(variant) => self.choose_drawing_variant(variant),
             Construction(enabled) => self.set_construction_mode(enabled),
             Pattern(kind) => self.open_pattern(kind),
@@ -285,6 +515,17 @@ impl DperMeasureApp {
                 AdvancedImageAction::RectifyPerspective => self.start_rectification(ctx),
             },
             Report => self.open_folder_export(ctx), Export(format) => self.export_current_data(format),
+            HelpManual => self.show_help_manual = true,
+            CopyVersion => {
+                ctx.copy_text(format!("DPER_Measure {}", env!("CARGO_PKG_VERSION")));
+                self.message = "Version copiée.".into();
+            }
+            OpenHelpLink(url) => {
+                if let Err(error) = webbrowser::open(url) {
+                    self.message = format!("Impossible d’ouvrir le navigateur ({error}). Adresse : {url}");
+                    ctx.copy_text(url.to_owned());
+                }
+            }
             Server => {
                 let running = self.mcp_server.as_ref().is_some_and(|server| matches!(server.status(), mcp_server::ServerStatus::Running));
                 self.mcp_server = None;
@@ -302,26 +543,55 @@ impl DperMeasureApp {
         ui.horizontal_wrapped(|ui| {
             match self.active_ribbon_tab {
             RibbonTab::Camera => {
-                ui.label("Caméra");
-                let previous = self.selected_camera;
-                let name = self.cameras.get(previous).map(|(_, name, _)| name.as_str()).unwrap_or("Aucune caméra");
+                use camera::SourceKind;
+
+                let previous_kind = self.camera_source_kind;
+                ui.label("Type de source");
+                egui::ComboBox::from_id_salt("ribbon-camera-source-kind")
+                    .selected_text(previous_kind.map_or("Toutes les sources", SourceKind::label))
+                    .width(138.0)
+                    .show_ui(ui, |ui| {
+                        *ui.visuals_mut() = dper_visuals();
+                        ui.selectable_value(&mut self.camera_source_kind, None, "Toutes les sources");
+                        for kind in SourceKind::OPTIONS {
+                            ui.selectable_value(&mut self.camera_source_kind, Some(kind), kind.label())
+                                .on_hover_text(kind.connection_help());
+                        }
+                    });
+
+                if previous_kind != self.camera_source_kind {
+                    self.refresh_cameras();
+                }
+                let visible: Vec<_> = self.cameras.iter().enumerate()
+                    .filter_map(|(index, (_, name, id))| self.camera_matches_source_kind(name, id).then_some(index))
+                    .collect();
+                ui.label("Périphérique");
+                let name = self.cameras.get(self.selected_camera)
+                    .map(|(_, name, _)| name.as_str()).unwrap_or(if visible.is_empty() {
+                        "Aucun périphérique détecté"
+                    } else {
+                        "Choisir un périphérique"
+                    });
                 egui::ComboBox::from_id_salt("ribbon-camera-select").selected_text(name).width(190.0).show_ui(ui, |ui| {
                     *ui.visuals_mut() = dper_visuals();
-                    for (index, (_, name, id)) in self.cameras.iter().enumerate() {
+                    for &index in &visible {
+                        let (_, name, id) = &self.cameras[index];
                         let homonym = self.cameras.iter().filter(|(_, other, _)| other == name).count() > 1;
                         let label = if homonym { format!("{name} · {id}") } else { name.clone() };
                         ui.selectable_value(&mut self.selected_camera, index, label).on_hover_text(id.as_str());
                     }
+                    if visible.is_empty() {
+                        ui.label("Branchez le périphérique et cliquez sur Actualiser.");
+                    }
                 });
-                if previous != self.selected_camera { self.camera_modes.clear(); self.camera_modes_camera = None; self.selected_camera_mode = None; }
-                if !self.camera_modes.is_empty() {
-                    let label = self.selected_camera_mode.and_then(|index| self.camera_modes.get(index))
-                        .map(|mode| mode.label.as_str()).unwrap_or("Résolution auto");
-                    egui::ComboBox::from_id_salt("ribbon-camera-mode").selected_text(label).width(170.0).show_ui(ui, |ui| {
-                        *ui.visuals_mut() = dper_visuals();
-                        ui.selectable_value(&mut self.selected_camera_mode, None, "Résolution auto");
-                        for (index, mode) in self.camera_modes.iter().enumerate() { ui.selectable_value(&mut self.selected_camera_mode, Some(index), &mode.label); }
-                    });
+                if let Some(kind) = self.camera_source_kind {
+                    ui.label("Aide connexion").on_hover_text(kind.connection_help());
+                }
+                if self.cameras.get(self.selected_camera).is_some_and(|(_, _, id)|
+                    self.camera_modes_camera.as_deref() != Some(id.as_str())) {
+                    self.camera_modes.clear();
+                    self.camera_modes_camera = None;
+                    self.selected_camera_mode = None;
                 }
                 ui.label("Optique");
                 let optics_editable = !self.imported_optics_recorded();
@@ -342,6 +612,11 @@ impl DperMeasureApp {
                         } });
                     ui.add(egui::DragValue::new(&mut self.timelapse_frame_count).range(2..=500).suffix(" images"));
                 });
+            }
+            RibbonTab::Files => {
+                ui.label(format!("Session  {}", self.session_directory().display()));
+                ui.separator();
+                ui.label(format!("Par défaut  {}", self.default_document_directory().display()));
             }
             RibbonTab::Calibration if self.calibration_mode => {
                 ui.label(egui::RichText::new(self.calibration_type.instruction()).size(13.0));
@@ -380,6 +655,9 @@ impl DperMeasureApp {
                 }
             }
             RibbonTab::Measurements => { ui.label("Choisissez un outil dans le ruban pour commencer un tracé."); }
+            RibbonTab::Help => {
+                ui.label(egui::RichText::new(concat!("DPER_Measure v", env!("CARGO_PKG_VERSION"))).strong().color(Color32::from_rgb(218, 230, 239)));
+            }
             RibbonTab::Automation => {
                 if let Some(server) = &self.mcp_server {
                     match server.status() {
@@ -393,6 +671,31 @@ impl DperMeasureApp {
             _ => { ui.label("Ouvrez le menu d’un groupe pour afficher toutes ses commandes."); }
             }
         });
+    }
+
+    fn help_manual_ui(&mut self, ctx: &egui::Context) {
+        if !self.show_help_manual {
+            return;
+        }
+        egui::Window::new("Manuel utilisateur")
+            .open(&mut self.show_help_manual)
+            .default_width(560.0)
+            .default_height(450.0)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                for (title, instructions) in [
+                    ("Acquérir une image", "Dans Caméra, sélectionnez le microscope puis démarrez le flux. Utilisez Capture → Figer pour arrêter l’image à l’écran, puis Photo PNG… pour l’enregistrer. Sur le flux direct, Photo PNG… enregistre la trame sans mettre la caméra en pause. Pour une image ou un projet existant, utilisez Fichiers."),
+                    ("Étalonner l’image", "Dans Calibration, placez les points sur une longueur connue et saisissez sa valeur. Utilisez un profil établi avec le même réglage optique et la même résolution. Sans étalonnage, les mesures sont affichées en pixels."),
+                    ("Mesurer", "Dans Mesures, choisissez un outil et placez les points sur l’image figée. Par exemple, Ligne utilise deux extrémités. Les résultats s’affichent dans le panneau Mesures."),
+                    ("Contrôler une cote", "Dans Inspection, importez le plan PDF ou l’image de référence. Vérifiez le nominal, la tolérance et l’association de la cote à la mesure avant de conclure."),
+                    ("Enregistrer ou exporter", "Utilisez Fichiers pour enregistrer le projet. Dans Exports, choisissez Rapport PDF / PPTX et sélectionnez les images et mesures à inclure."),
+                    ("Résoudre un problème", "Caméra absente : vérifiez la connexion USB, puis cliquez sur Actualiser. Import PDF indisponible : vérifiez Poppler. La reconnaissance de texte sur les scans utilise Tesseract. La vidéo MP4 utilise FFmpeg. Redémarrez DPER_Measure après l’installation d’un prérequis."),
+                ] {
+                    ui.heading(title);
+                    ui.add(egui::Label::new(instructions).wrap());
+                    ui.add_space(10.0);
+                }
+            });
     }
 
     pub(super) fn manual_tool_options(&mut self, ui: &mut egui::Ui) {
@@ -421,7 +724,7 @@ impl DperMeasureApp {
         ui.checkbox(&mut self.construction_snap_enabled, "Constructions")
             .on_hover_text("Accrocher aux sommets, centres et intersections des constructions.");
         let expected = self.drawing_variant.required_points().map(|count| count.to_string()).unwrap_or_else(|| match self.mode {
-            Tool::Polyline => "≥ 2".into(), Tool::ObjectCount => "≥ 1".into(), _ => "≥ 3".into(),
+            Tool::Polyline | Tool::Spline => "≥ 2".into(), Tool::ObjectCount => "≥ 1".into(), _ => "≥ 3".into(),
         });
         ui.label(egui::RichText::new(format!("{} / {} points", self.pending.len(), expected)).strong());
         if self.drawing_variant.required_points().is_none_or(|required| self.pending.len() >= required)

@@ -10,6 +10,11 @@ enum MirrorOrientation {
     Vertical,
 }
 
+enum SplineDraftAction {
+    FinishOpen,
+    Close,
+}
+
 impl MirrorOrientation {
     fn constrain(self, anchor: Point, mut point: Point) -> Point {
         match self {
@@ -115,21 +120,25 @@ impl DperMeasureApp {
         }
     }
 
-    fn guide_path(measurement: &Measurement) -> Vec<Point> {
-        if let Some(curve) = geometry::sampled_curve(measurement.kind, &measurement.points, 192) { return curve; }
-        let points = &measurement.points;
-        if measurement.kind == Tool::Rectangle && points.len() >= 2 {
+    fn guide_path(kind: Tool, points: &[Point]) -> Vec<Point> {
+        if let Some(curve) = geometry::sampled_curve(kind, points, 192) { return curve; }
+        if kind == Tool::Rectangle && points.len() >= 2 {
             let (a, b) = (points[0], points[1]);
             return vec![a, Point { x: b.x, y: a.y }, b, Point { x: a.x, y: b.y }, a];
         }
-        let mut path = points.clone();
-        if measurement.kind == Tool::Polygon && points.len() >= 3 { path.push(points[0]); }
+        let mut path = points.to_vec();
+        if kind == Tool::Polygon && points.len() >= 3 { path.push(points[0]); }
         path
     }
 
     pub(super) fn paint_dashed_geometry(painter: &egui::Painter, rect: Rect, w: f32, h: f32,
         measurement: &Measurement, color: Color32, width: f32) {
-        let points = Self::guide_path(measurement).into_iter()
+        Self::paint_dashed_shape(painter, rect, w, h, (measurement.kind, &measurement.points), color, width);
+    }
+
+    fn paint_dashed_shape(painter: &egui::Painter, rect: Rect, w: f32, h: f32,
+        shape: (Tool, &[Point]), color: Color32, width: f32) {
+        let points = Self::guide_path(shape.0, shape.1).into_iter()
             .map(|point| Self::point_to_screen(point, rect, w, h)).collect::<Vec<_>>();
         let mut phase = 0.0_f32;
         let mut fragments = 0_usize;
@@ -155,10 +164,85 @@ impl DperMeasureApp {
         }
     }
 
+    fn spline_draft_action(&self, pointer: Pos2, rect: Rect, w: f32, h: f32) -> Option<SplineDraftAction> {
+        const HIT_RADIUS: f32 = 8.0;
+        if self.mode != Tool::Spline || self.calibration_mode || self.annotation_mode
+            || self.pattern_dialog.is_some() || self.video_recording.is_some()
+            || self.timelapse_capture.is_some() || !rect.contains(pointer)
+        {
+            return None;
+        }
+        if self.pending.len() >= 3
+            && Self::point_to_screen(self.pending[0], rect, w, h).distance(pointer) <= HIT_RADIUS
+        {
+            return Some(SplineDraftAction::Close);
+        }
+        let curve = geometry::sampled_curve(Tool::Spline, &self.pending, 192)?;
+        let hit = curve.windows(2).any(|pair| {
+            let [a, b] = [pair[0], pair[1]].map(|point| Self::point_to_screen(point, rect, w, h));
+            Self::distance_to_segment(pointer, a, b) <= HIT_RADIUS
+        });
+        hit.then_some(SplineDraftAction::FinishOpen)
+    }
+
+    pub(super) fn finish_spline_at(&mut self, pointer: Pos2, rect: Rect, w: f32, h: f32) -> bool {
+        let Some(action) = self.spline_draft_action(pointer, rect, w, h) else { return false; };
+        self.finish_drawing(matches!(action, SplineDraftAction::Close));
+        true
+    }
+
+    pub(super) fn paint_live_drawing_draft(&self, painter: &egui::Painter, rect: Rect, w: f32, h: f32,
+        hover: Option<Pos2>) -> bool {
+        let variant = self.drawing_variant;
+        let has_live_preview = matches!(variant.base_tool(), Tool::Circle | Tool::Rectangle | Tool::Polyline | Tool::Spline)
+            || matches!(variant, DrawingVariant::Rectangle3 | DrawingVariant::RoundedRectangle);
+        if self.calibration_mode || self.pending.is_empty() || !has_live_preview {
+            return false;
+        }
+
+        let painter = painter.with_clip_rect(rect);
+        let color = if self.construction_mode {
+            Color32::from_rgb(190, 110, 255)
+        } else {
+            measurement_graphics::CYAN
+        };
+        let mut points = self.pending.clone();
+        if let Some(pointer) = hover.filter(|pointer| rect.contains(*pointer)
+            && variant.required_points().is_none_or(|count| points.len() < count))
+        {
+            if let Some(action) = self.spline_draft_action(pointer, rect, w, h) {
+                painter.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if matches!(action, SplineDraftAction::Close) {
+                    points.push(points[0]);
+                }
+            } else {
+                let raw = Self::point_from_screen(pointer, rect, w, h);
+                let point = self.construction_snap(raw).map(|(point, _)| point)
+                    .or_else(|| self.edge_snap_preview.as_ref().map(|edge| edge.point))
+                    .unwrap_or(raw);
+                points.push(point);
+            }
+        }
+        let resolved = variant.resolve(&points, self.drawing_radius_px)
+            .or_else(|_| variant.resolve(&self.pending, self.drawing_radius_px));
+        if let Ok((kind, outline)) = resolved {
+            Self::paint_dashed_shape(&painter, rect, w, h, (kind, &outline), color, 2.0);
+        } else if variant == DrawingVariant::Rectangle3 && points.len() >= 2 {
+            Self::paint_dashed_shape(&painter, rect, w, h, (Tool::Distance, &points[..2]), color, 2.0);
+        } else if self.pending.len() >= 2 {
+            Self::paint_dashed_shape(&painter, rect, w, h, (Tool::Polyline, &self.pending), color, 2.0);
+        }
+        for &point in &self.pending {
+            Self::paint_vertex(&painter, Self::point_to_screen(point, rect, w, h), color, 4.5);
+        }
+        true
+    }
+
     pub(super) fn render_construction(&self, painter: &egui::Painter, rect: Rect, w: f32, h: f32,
         measurement: &Measurement, selected: bool) {
         let color = if selected { Color32::from_rgb(235, 158, 255) } else { Color32::from_rgb(190, 110, 255) };
-        Self::paint_dashed_geometry(painter, rect, w, h, measurement, color, if selected { 4.0 } else { 3.0 });
+        Self::paint_dashed_geometry(painter, rect, w, h, measurement,
+            color, if selected { 4.0 } else { 3.0 });
         if let Some(center) = Self::guide_center(measurement) {
             let center = Self::point_to_screen(center, rect, w, h);
             for delta in [Vec2::new(11.0, 0.0), Vec2::new(0.0, 11.0)] {
@@ -167,7 +251,7 @@ impl DperMeasureApp {
             Self::paint_vertex(painter, center, color, 3.5);
         }
         if measurement.kind == Tool::Rectangle && measurement.points.len() >= 2 {
-            let path = Self::guide_path(measurement);
+            let path = Self::guide_path(measurement.kind, &measurement.points);
             for (a, b) in [(path[0], path[2]), (path[1], path[3])] {
                 measurement_graphics::dashed_segment(painter, Self::point_to_screen(a, rect, w, h),
                     Self::point_to_screen(b, rect, w, h), color, 2.0, 7.0, 5.0);
@@ -195,7 +279,7 @@ impl DperMeasureApp {
             candidates.extend(guide.points.iter().copied().map(|p| (p, vec![guide.id])));
             candidates.extend(Self::guide_center(guide).map(|p| (p, vec![guide.id])));
             if matches!(guide.kind, Tool::Distance | Tool::Polyline | Tool::Rectangle | Tool::Polygon) {
-                let path = Self::guide_path(guide);
+                let path = Self::guide_path(guide.kind, &guide.points);
                 for pair in path.windows(2).take(128_usize.saturating_sub(segments.len())) {
                     segments.push((pair[0], pair[1], guide.id));
                 }

@@ -4,6 +4,50 @@ use super::*;
 use std::collections::BTreeSet;
 
 impl DperMeasureApp {
+    pub(super) fn selected_line(&self) -> Option<&Measurement> {
+        let id = self.selected_measurement?;
+        self.measurements.iter().find(|m| {
+            m.id == id && m.capture_id == self.capture_id && m.kind == Tool::Distance && m.points.len() == 2
+        })
+    }
+
+    pub(super) fn align_selected_line(&mut self, horizontal: bool) {
+        let Some(before) = self.selected_line().cloned() else { return; };
+        if !self.image_is_editable() || self.pattern_dialog.is_some() {
+            self.message = "Figez l’image et terminez l’action en cours avant d’aligner le trait.".into();
+            return;
+        }
+        if !before.is_construction && !self.quality_assessment.as_ref().is_some_and(|quality| quality.is_exploitable) {
+            self.message = self.quality_gate_message();
+            return;
+        }
+        let mut after = before.clone();
+        if horizontal {
+            let center_y = (before.points[0].y + before.points[1].y) / 2.0;
+            after.points[0].y = center_y;
+            after.points[1].y = center_y;
+        } else {
+            let center_x = (before.points[0].x + before.points[1].x) / 2.0;
+            after.points[0].x = center_x;
+            after.points[1].x = center_x;
+        }
+        if !geometry::is_nondegenerate(after.kind, &after.points) {
+            self.message = "Le trait n’a pas de longueur sur cet axe.".into();
+            return;
+        }
+        let direction = if horizontal { "horizontal" } else { "vertical" };
+        if after.points == before.points {
+            self.message = format!("Le trait est déjà {direction}.");
+            return;
+        }
+        let id = before.id;
+        if let Some(measurement) = self.measurements.iter_mut().find(|m| m.id == id) {
+            *measurement = after.clone();
+        }
+        self.record_measurement_action(MeasurementHistoryAction::Edited { id, before, after });
+        self.message = format!("Trait {direction}. La longueur est recalculée.");
+    }
+
     pub(super) fn clear_pending(&mut self) {
         self.cancel_selection_gesture();
         self.calibration_point_edit = None;
@@ -213,7 +257,7 @@ impl DperMeasureApp {
     pub(super) fn edit_handles(m: &Measurement, rect: Rect, image_w: f32, image_h: f32) -> Vec<EditHandle> {
         let mut handles = Vec::new();
         let points = &m.points;
-        if m.is_construction {
+        if m.is_construction || m.kind == Tool::Rectangle {
             if let Some(center) = Self::guide_center(m) {
                 handles.push(EditHandle {
                     position: Self::point_to_screen(center, rect, image_w, image_h),
@@ -291,6 +335,9 @@ impl DperMeasureApp {
                 }
             }
             _ => {
+                let points = if m.kind == Tool::Spline && geometry::spline_is_closed(points) {
+                    &points[..points.len() - 1]
+                } else { points.as_slice() };
                 for (index, image_point) in points.iter().copied().enumerate() {
                     handles.push(EditHandle {
                         position: Self::point_to_screen(image_point, rect, image_w, image_h),
@@ -459,13 +506,16 @@ impl DperMeasureApp {
     }
 
     pub(super) fn measurement_gesture_active(&self) -> bool {
-        self.numeric_resize_dialog.is_some() || self.point_edit.is_some() || self.selection_marquee.is_some() || self.measurement_group_move.is_some()
+        self.numeric_resize_dialog.is_some() || self.point_edit.is_some()
+            || self.selection_marquee.is_some() || self.measurement_group_move.is_some()
+            || self.annotation_badge_drag.is_some()
     }
 
     pub(super) fn cancel_selection_gesture(&mut self) {
-        // Both multi-selection gestures are previews; the model changes only on release.
+        // Selection drags are previews; the model changes only on release.
         self.selection_marquee=None;
         self.measurement_group_move=None;
+        self.annotation_badge_drag=None;
     }
 
     pub(super) fn marquee_selection(&self, marquee: &SelectionMarquee, rect: Rect, w:f32, h:f32) -> Vec<u64> {
@@ -532,15 +582,27 @@ impl DperMeasureApp {
 
     pub(super) fn begin_selection_gesture(&mut self, pointer:Pos2, rect:Rect,w:f32,h:f32,
                                painter:&egui::Painter, additive:bool,toggle:bool) {
-        if let Some(annotation_id)=self.annotation_at(pointer,rect,w,h,painter) {
+        if let Some(visual)=self.annotation_at(pointer,rect,w,h,painter) {
+            let annotation_id = visual.id;
             let measurement_ids=if additive || toggle {self.measurement_selection_ids()} else {Vec::new()};
             let mut annotation_ids=if additive || toggle {
                 self.selected_annotations.iter().cloned().collect::<Vec<_>>()
             } else {Vec::new()};
             if toggle && annotation_ids.contains(&annotation_id) {
                 annotation_ids.retain(|selected|selected!=&annotation_id);
-            } else if !annotation_ids.contains(&annotation_id) {annotation_ids.push(annotation_id);}
+            } else if !annotation_ids.contains(&annotation_id) {annotation_ids.push(annotation_id.clone());}
             self.set_combined_selection(measurement_ids,annotation_ids);
+            if !additive && !toggle && self.image_is_editable() {
+                if let Some(badge) = visual.badge.filter(|badge| badge.contains(pointer)) {
+                    self.annotation_badge_drag = Some(AnnotationBadgeDrag {
+                        id: annotation_id,
+                        capture_id: self.capture_id.clone(),
+                        pointer_origin: pointer,
+                        center_offset: badge.center() - pointer,
+                        preview: None,
+                    });
+                }
+            }
             self.message=format!("Sélection : {} mesure(s), {} annotation(s).",
                 self.selected_measurements.len(),self.selected_annotations.len());
             return;
@@ -586,6 +648,13 @@ impl DperMeasureApp {
     }
 
     pub(super) fn update_selection_gesture(&mut self,pointer:Pos2,rect:Rect,w:f32,h:f32) {
+        if let Some(drag) = self.annotation_badge_drag.as_mut() {
+            if drag.preview.is_some() || pointer.distance(drag.pointer_origin) >= 6.0 {
+                let center = Self::annotation_badge_center(pointer + drag.center_offset, rect);
+                drag.preview = Some(Self::point_from_screen(center, rect, w, h));
+            }
+            return;
+        }
         if let Some(marquee)=self.selection_marquee.as_mut() {
             marquee.end=Self::point_from_screen(pointer,rect,w,h);
             marquee.dragged |= pointer.distance(marquee.pointer_origin)>=6.0;
@@ -624,6 +693,21 @@ impl DperMeasureApp {
     }
 
     pub(super) fn finish_selection_gesture(&mut self) {
+        if let Some(drag) = self.annotation_badge_drag.take() {
+            if drag.capture_id == self.capture_id && self.image_is_editable() {
+                if let Some(position) = drag.preview {
+                    if let Some(annotation) = self.annotations.iter_mut().find(|annotation| annotation.id == drag.id) {
+                        if annotation.badge_position_native_px != Some(position) {
+                            annotation.badge_position_native_px = Some(position);
+                            self.session_saved = false;
+                            self.document_revision = self.document_revision.wrapping_add(1);
+                            self.message = "Étiquette d’annotation déplacée.".into();
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if let Some(marquee)=self.selection_marquee.take() {
             if marquee.dragged {
                 self.set_combined_selection(marquee.preview,marquee.preview_annotations);
@@ -766,7 +850,14 @@ impl DperMeasureApp {
         };
         match target {
             EditTarget::LabelCard => {}
-            EditTarget::Vertex(index) => proposed[index] = edited_point,
+            EditTarget::Vertex(index) => {
+                let shared_endpoint = index == 0 && edit.before.kind == Tool::Spline
+                    && geometry::spline_is_closed(&proposed);
+                proposed[index] = edited_point;
+                if shared_endpoint {
+                    *proposed.last_mut().unwrap() = edited_point;
+                }
+            }
             EditTarget::CircleCenter | EditTarget::TranslateShape => {
                 let anchor = if matches!(target, EditTarget::TranslateShape) {
                     Self::guide_center(&edit.before).unwrap_or(proposed[0])
@@ -885,6 +976,9 @@ impl DperMeasureApp {
         self.display_correction_drag_active = false;
         if display_action && self.display_history_priority && !self.measurement_gesture_active() {
             if self.undo_measurement_action() { self.message = "Dernier réglage d’image annulé.".into(); }
+        } else if self.annotation_badge_drag.is_some() {
+            self.cancel_selection_gesture();
+            self.message = "Déplacement de l’étiquette annulé.".into();
         } else if self.selection_marquee.is_some() || self.measurement_group_move.is_some() {
             self.cancel_selection_gesture();
             self.message="Sélection ou déplacement groupé annulé.".into();
@@ -946,6 +1040,11 @@ impl DperMeasureApp {
 
     pub(super) fn escape_active_mode(&mut self) {
         self.active_manual_control = None;
+        if self.annotation_badge_drag.is_some() {
+            self.cancel_selection_gesture();
+            self.message = "Déplacement de l’étiquette annulé.".into();
+            return;
+        }
         if self.annotation_mode {
             self.leave_annotation_mode(false);
             return;
@@ -989,7 +1088,17 @@ impl DperMeasureApp {
         if label_target.is_some() {return label_target;}
         let mut nearest: Option<(u64,f32)> = None;
         for measurement in &self.measurements {
-            if let Some((_, distance)) = Self::nearest_edit_handle(measurement, pointer, rect, image_w, image_h) {
+            let distance = Self::nearest_edit_handle(measurement, pointer, rect, image_w, image_h)
+                .map(|(_, distance)| distance)
+                .or_else(|| {
+                    if measurement.kind != Tool::Spline { return None; }
+                    let curve = geometry::sampled_curve(measurement.kind, &measurement.points, 96)?;
+                    curve.windows(2).map(|pair| {
+                        let [a, b] = [pair[0], pair[1]].map(|p| Self::point_to_screen(p, rect, image_w, image_h));
+                        Self::distance_to_segment(pointer, a, b)
+                    }).filter(|&distance| distance <= 8.0).min_by(f32::total_cmp)
+                });
+            if let Some(distance) = distance {
                 if nearest.is_none_or(|(_,best)| distance < best) {
                     nearest = Some((measurement.id,distance));
                 }

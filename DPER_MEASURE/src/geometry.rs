@@ -19,6 +19,7 @@ impl Point {
 pub enum Tool {
     Distance,
     Polyline,
+    Spline,
     Angle,
     Circle,
     Rectangle,
@@ -36,6 +37,7 @@ impl Tool {
         match self {
             Self::Distance => "Distance",
             Self::Polyline => "Ligne brisée",
+            Self::Spline => "Spline par points",
             Self::Angle => "Angle (3 points)",
             Self::Circle => "Cercle (centre + bord)",
             Self::Rectangle => "Rectangle",
@@ -63,7 +65,8 @@ impl Tool {
     pub fn instruction(self) -> &'static str {
         match self {
             Self::Distance => "Cliquez les deux extrémités de la distance.",
-            Self::Polyline => "Cliquez les sommets, puis terminez le tracé.",
+            Self::Polyline => "Cliquez les sommets, puis choisissez Terminer ou appuyez sur Entrée.",
+            Self::Spline => "Placez les points de passage. Dès trois points, cliquez le premier pour fermer la boucle. Cliquez ailleurs sur la courbe ou appuyez sur Entrée pour terminer la courbe ouverte.",
             Self::Angle => "Cliquez un point sur la première branche, puis le sommet, puis un point sur la seconde branche.",
             Self::Circle => "Cliquez le centre, puis un point du bord.",
             Self::Rectangle => "Cliquez deux coins opposés. Les diagonales pointillées se croisent au centre.",
@@ -83,7 +86,7 @@ impl Tool {
             Self::Angle | Self::PointLineDistance | Self::Ellipse | Self::Arc => Some(3),
             Self::ParallelDistance => Some(4),
             Self::Coordinate => Some(1),
-            Self::Polyline | Self::Polygon | Self::CircleFit | Self::ObjectCount => None,
+            Self::Polyline | Self::Spline | Self::Polygon | Self::CircleFit | Self::ObjectCount => None,
         }
     }
 }
@@ -186,6 +189,9 @@ pub struct Annotation {
     pub id: String,
     pub text: String,
     pub target: AnnotationTarget,
+    /// Center of the badge in native image pixels. None uses automatic placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge_position_native_px: Option<Point>,
     #[serde(default)]
     pub created_at_unix_secs: u64,
 }
@@ -220,6 +226,12 @@ pub fn is_nondegenerate(kind: Tool, pts: &[Point]) -> bool {
     match kind {
         Tool::Distance => pts.len() >= 2 && pts[0].dist(pts[1]) > EPSILON,
         Tool::Polyline => pts.len() >= 2 && polyline_length(pts) > EPSILON,
+        Tool::Spline => pts.len() >= 2
+            && pts.windows(2).all(|pair| {
+                let length = pair[0].dist(pair[1]);
+                length.is_finite() && length > EPSILON
+            })
+            && (!spline_is_closed(pts) || pts.iter().skip(2).any(|p| *p != pts[0] && *p != pts[1])),
         Tool::Angle => pts.len() >= 3 && angle_deg(pts[0], pts[1], pts[2]).is_some(),
         Tool::Circle => pts.len() >= 2 && pts[0].dist(pts[1]) > EPSILON,
         Tool::Rectangle => pts.len() >= 2
@@ -357,7 +369,64 @@ pub fn arc_geometry(points: &[Point]) -> Option<ArcGeometry> {
 }
 
 /// Sample a curved measurement in native image coordinates for drawing/export.
+/// A closed spline stores its first fit point again at the end.
+pub fn spline_is_closed(points: &[Point]) -> bool {
+    points.len() >= 4 && points.first() == points.last()
+}
+
+/// Centripetal Catmull–Rom interpolation. Sample each span separately so the
+/// polyline includes every fit point exactly, even with uneven point spacing.
+fn sampled_spline(points: &[Point], segments: usize) -> Option<Vec<Point>> {
+    if !is_nondegenerate(Tool::Spline, points) { return None; }
+    let intervals: Vec<_> = points.windows(2).map(|pair| pair[0].dist(pair[1]).sqrt()).collect();
+    let span_count = intervals.len();
+    let per_span = (segments / span_count).clamp(8, 64);
+    let closed = spline_is_closed(points);
+    let tangent = |index: usize, coordinate: fn(Point) -> f64| {
+        let slope = |span: usize| (coordinate(points[span + 1]) - coordinate(points[span])) / intervals[span];
+        if !closed && index == 0 { return slope(0); }
+        if !closed && index == span_count { return slope(index - 1); }
+        let previous = if index == 0 { span_count - 1 } else { index - 1 };
+        let next = if index == span_count { 0 } else { index };
+        let before = intervals[previous];
+        let after = intervals[next];
+        (slope(previous) * after + slope(next) * before) / (before + after)
+    };
+    let mut sampled = Vec::new();
+    for (index, pair) in points.windows(2).enumerate() {
+        let interval = intervals[index];
+        let mx = [tangent(index, |p| p.x) * interval, tangent(index + 1, |p| p.x) * interval];
+        let my = [tangent(index, |p| p.y) * interval, tangent(index + 1, |p| p.y) * interval];
+        sampled.push(pair[0]);
+        for step in 1..per_span {
+            let t = step as f64 / per_span as f64;
+            let remaining = 1.0 - t;
+            let blend = t * t * (3.0 - 2.0 * t);
+            let first_tangent = t * remaining * remaining;
+            let second_tangent = -t * t * remaining;
+            let interpolate = |a, b, tangents: [f64; 2]| {
+                a + blend * (b - a) + first_tangent * tangents[0] + second_tangent * tangents[1]
+            };
+            sampled.push(Point {
+                x: interpolate(pair[0].x, pair[1].x, mx),
+                y: interpolate(pair[0].y, pair[1].y, my),
+            });
+        }
+    }
+    sampled.push(*points.last()?);
+    Some(sampled)
+}
+
+pub fn spline_length(measurement: &Measurement, calibrated: bool) -> Option<f64> {
+    let mut points = sampled_spline(&measurement.points, 512)?;
+    if calibrated {
+        for point in &mut points { *point = metric_point(measurement, *point); }
+    }
+    Some(polyline_length(&points)).filter(|length| length.is_finite())
+}
+
 pub fn sampled_curve(kind: Tool, points: &[Point], segments: usize) -> Option<Vec<Point>> {
+    if kind == Tool::Spline { return sampled_spline(points, segments); }
     let segments = segments.max(8);
     let (center, radius, start, sweep, ellipse_axes) = match kind {
         Tool::Circle if points.len() >= 2 => (points[0], points[0].dist(points[1]), 0.0,
@@ -400,6 +469,9 @@ pub fn exceeds_image_bounds(kind: Tool, points: &[Point], width: u32, height: u3
     if width == 0 || height == 0 || points.iter().copied().any(outside) { return true; }
 
     match kind {
+        Tool::Spline => {
+            if sampled_spline(points, 512).is_some_and(|curve| curve.into_iter().any(outside)) { return true; }
+        }
         Tool::Circle if points.len() >= 2 => {
             let radius = points[0].dist(points[1]);
             if [
@@ -521,6 +593,7 @@ fn geometry_result(m: &Measurement) -> String {
     match m.kind {
         Tool::Distance if points.len() >= 2 => len(points[0].dist(points[1])),
         Tool::Polyline if points.len() >= 2 => len(polyline_length(&points)),
+        Tool::Spline => spline_length(m, calibrated).map(len).unwrap_or_else(|| "Spline indéfinie".into()),
         Tool::Angle if points.len() >= 3 => angle_deg(points[0], points[1], points[2])
             .map(|d| format!("{:.2}°", d)).unwrap_or_else(|| "Angle indéfini".into()),
         Tool::Circle if points.len() >= 2 => format!("Ø {}", len(2.0 * points[0].dist(points[1]))),
@@ -588,6 +661,18 @@ pub fn calibration_mm_per_px(a: Point, b: Point, real_mm: f64) -> Result<f64, &'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spline_passes_through_each_fit_point_and_curves_between_them() {
+        let fit = [Point { x: 0.0, y: 0.0 }, Point { x: 10.0, y: 10.0 }, Point { x: 40.0, y: 10.0 }];
+        let curve = sampled_curve(Tool::Spline, &fit, 128).unwrap();
+        assert_eq!(curve[0], fit[0]);
+        assert_eq!(curve[64], fit[1]);
+        assert_eq!(curve[128], fit[2]);
+        assert!(curve[96].y > 10.0);
+        assert!(polyline_length(&curve) > polyline_length(&fit));
+        assert!(sampled_curve(Tool::Spline, &[fit[0], fit[0]], 128).is_none());
+    }
     #[test]
     fn one_cm_reference() {
         let s = calibration_mm_per_px(Point {x: 0.0, y:0.0}, Point {x: 500.0, y:0.0}, 10.0).unwrap();

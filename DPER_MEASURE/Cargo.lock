@@ -1113,6 +1113,7 @@ dependencies = [
  "nokhwa",
  "png",
  "quick-xml",
+ "raw-window-handle",
  "rfd",
  "rmcp",
  "same-file",
@@ -1120,6 +1121,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "webbrowser",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

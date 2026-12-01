@@ -99,7 +99,7 @@ pub fn intersects_selection(m: &Measurement, area_native_bounds: [f64; 4]) -> bo
             let projection=Point{x:first.x+normal.x*separation,y:first.y+normal.y*separation};
             area.segment(first,projection)
         }
-        Tool::CircleFit | Tool::Ellipse | Tool::Arc => {
+        Tool::CircleFit | Tool::Ellipse | Tool::Arc | Tool::Spline => {
             let Some(curve) = geometry::sampled_curve(m.kind, points, 96) else { return false; };
             if area.polyline(&curve, false) { return true; }
             // The displayed diameter/axes are also part of the drawn measurement.

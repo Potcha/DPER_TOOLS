@@ -1260,7 +1260,7 @@ fn measurement_vectors(measurement: &Measurement, image_box: (i64, i64, i64, i64
             xml.push_str(&path_shape(*next_id, &points, true, color));
             *next_id += 1;
         }
-        Tool::CircleFit | Tool::Ellipse | Tool::Arc => {
+        Tool::CircleFit | Tool::Ellipse | Tool::Arc | Tool::Spline => {
             if let Some(samples) = crate::geometry::sampled_curve(measurement.kind, &measurement.points, 128) {
                 let mut path = Vec::new();
                 for segment in samples.windows(2) {
@@ -1706,6 +1706,7 @@ mod tests {
             id: "comment-source".into(),
             text: "Observer le bord gauche du motif".into(),
             target: crate::geometry::AnnotationTarget::Measurement { measurement_id: 51 },
+            badge_position_native_px: None,
             created_at_unix_secs: 0,
         });
 

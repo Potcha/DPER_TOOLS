@@ -6,9 +6,9 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Response, R
 #[derive(Clone, Copy, Debug)]
 pub enum Icon {
     Camera, Folder, Ruler, Check, Image, Document, Settings, Select, Distance, Angle,
-    Point, Rectangle, Ellipse, Polyline, Parallel, Grid, Crosshair, Undo, Redo, ZoomIn, ZoomOut, Fit,
+    Point, Rectangle, Ellipse, Polyline, Spline, Parallel, Grid, Crosshair, Undo, Redo, ZoomIn, ZoomOut, Fit,
     Chart, Coordinates, Shapes, Database, Comment, Hand, Sun, Layers, Help,
-    Play, Video, Clock, Save, Close, Filter, Crop, Export, Refresh,
+    Play, Pause, Video, Clock, Save, Close, Filter, Crop, Export, Refresh,
     Construction, Mirror, CircularPattern, RectangularPattern,
 }
 
@@ -44,7 +44,7 @@ pub enum MenuItemTone { Standard, Success, Danger }
 /// Shared visual tokens from the DPER_MEASURE reference pack, in egui points.
 pub struct UiTokens;
 impl UiTokens {
-    pub const NAVY_900: Color32 = Color32::from_rgb(8, 49, 92);
+    pub const NAVY_900: Color32 = Color32::from_rgb(28, 34, 41);
     pub const NAVY_800: Color32 = Color32::from_rgb(18, 67, 111);
     pub const BLUE_700: Color32 = Color32::from_rgb(7, 86, 165);
     pub const BLUE_500: Color32 = Color32::from_rgb(22, 136, 207);
@@ -56,10 +56,10 @@ impl UiTokens {
     pub const TEXT_600: Color32 = Color32::from_rgb(82, 107, 137);
     pub const CANVAS_900: Color32 = Color32::from_rgb(6, 18, 36);
     pub const SUCCESS_500: Color32 = Color32::from_rgb(56, 179, 74);
-    pub const HEADER_HEIGHT: f32 = 66.0;
+    pub const HEADER_HEIGHT: f32 = 45.0;
     pub const STATUS_HEIGHT: f32 = 37.0;
     pub const RIGHT_WIDTH: f32 = 356.0;
-    pub const NAV_HEIGHT: f32 = 46.0;
+    pub const NAV_HEIGHT: f32 = 31.0;
     pub const TILE_HEIGHT: f32 = 61.0;
     pub const TILE_GAP: f32 = 5.0;
     pub const MENU_ITEM_HEIGHT: f32 = 46.0;
@@ -158,7 +158,7 @@ pub fn navigation_tab_button(
     uv: Rect,
     active: bool,
 ) -> Response {
-    navigation_menu_button_impl(ui, label, active, false, 36.0, 23.0, 52.0, |painter, icon_rect| {
+    navigation_menu_button_impl(ui, label, active, false, 21.0, 15.0, 29.0, |painter, icon_rect| {
         painter.image(texture.id(), icon_rect, uv, Color32::WHITE);
     })
 }
@@ -173,28 +173,30 @@ fn navigation_menu_button_impl(
     label_left: f32,
     paint_navigation_icon: impl FnOnce(&Painter, Rect),
 ) -> Response {
-    let label_font = font(14.0, true);
+    let label_font = font(12.5, true);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), label_font.clone(), Color32::WHITE);
-    let width = galley.size().x + label_left + if has_dropdown { 44.0 } else { 26.0 };
+    let width = galley.size().x + label_left + if has_dropdown { 32.0 } else { 11.0 };
     let response = ui.add_sized(
         vec2(width, UiTokens::NAV_HEIGHT),
         egui::Button::new(RichText::new(label).strong().color(Color32::TRANSPARENT)).frame(false),
     );
     let rect = response.rect;
-    let (mut top, mut bottom, border) = if active {
-        (Color32::from_rgb(10, 163, 225), Color32::from_rgb(0, 119, 190), Color32::from_rgb(38, 187, 235))
+    let (fill, text_color) = if active {
+        (Color32::from_rgb(27, 49, 65), Color32::from_rgb(226, 247, 255))
+    } else if response.is_pointer_button_down_on() || response.hovered() {
+        (Color32::from_rgb(31, 44, 60), Color32::WHITE)
     } else {
-        (Color32::from_rgb(39, 76, 115), Color32::from_rgb(24, 57, 91), Color32::from_rgb(53, 92, 132))
+        (Color32::TRANSPARENT, Color32::from_rgb(174, 195, 212))
     };
-    if response.is_pointer_button_down_on() { std::mem::swap(&mut top, &mut bottom); }
-    else if response.hovered() { top = top.gamma_multiply(1.12); bottom = bottom.gamma_multiply(1.12); }
     let painter = ui.painter_at(rect);
-    gradient(&painter, rect, 5.0, top, bottom);
-    outline(&painter, rect, 5, border, if response.has_focus() { 2.0 } else { 1.0 });
+    painter.rect_filled(rect, 7, fill);
+    if response.has_focus() {
+        outline(&painter, rect, 7, Color32::from_rgb(78, 178, 215), 1.5);
+    }
     let icon_rect = Rect::from_center_size(pos2(rect.left() + icon_center_x, rect.center().y), vec2(icon_size, icon_size));
     paint_navigation_icon(&painter, icon_rect);
     painter.text(pos2(rect.left() + label_left, rect.center().y), Align2::LEFT_CENTER,
-        label, label_font, Color32::WHITE);
+        label, label_font, text_color);
     if has_dropdown {
         let chevron = pos2(rect.right() - 13.0, rect.center().y + 1.0);
         painter.line_segment([chevron + vec2(-3.0, -2.0), chevron], Stroke::new(1.5, Color32::from_rgb(224, 239, 251)));
@@ -202,7 +204,7 @@ fn navigation_menu_button_impl(
     }
     if active {
         painter.line_segment([pos2(rect.center().x - 12.0, rect.bottom() - 2.0),
-            pos2(rect.center().x + 12.0, rect.bottom() - 2.0)], Stroke::new(2.5, Color32::WHITE));
+            pos2(rect.center().x + 12.0, rect.bottom() - 2.0)], Stroke::new(2.0, Color32::from_rgb(73, 204, 239)));
     }
     response
 }
@@ -219,7 +221,7 @@ pub fn ribbon_command_button(
     let width = if compact { 60.0 } else { 78.0 };
     let response = ui.add_enabled_ui(enabled, |ui| {
         ui.add_sized(
-            vec2(width, 74.0),
+            vec2(width, 57.0),
             egui::Button::new(RichText::new(label).color(Color32::TRANSPARENT)).frame(false),
         )
     }).inner;
@@ -232,10 +234,10 @@ pub fn ribbon_command_button(
         (Color32::from_rgb(67, 31, 42), Color32::from_rgb(146, 59, 72),
             Color32::from_rgb(255, 126, 137), Color32::from_rgb(255, 223, 225))
     } else if selected || matches!(tone, Tone::Action | Tone::Primary) {
-        (Color32::from_rgb(0, 113, 175), Color32::from_rgb(27, 190, 239),
+        (Color32::from_rgb(41, 83, 101), Color32::from_rgb(74, 164, 176),
             Color32::WHITE, Color32::WHITE)
     } else {
-        (Color32::from_rgb(15, 37, 59), Color32::from_rgb(41, 69, 97),
+        (Color32::from_rgb(41, 48, 57), Color32::from_rgb(56, 66, 76),
             Color32::from_rgb(162, 220, 249), Color32::from_rgb(225, 237, 248))
     };
     if response.is_pointer_button_down_on() {
@@ -243,7 +245,6 @@ pub fn ribbon_command_button(
     } else if response.hovered() && enabled {
         fill = fill.gamma_multiply(1.22);
     }
-    painter.rect_filled(rect.translate(vec2(0.0, 2.0)), 7, Color32::from_rgb(7, 17, 29));
     painter.rect_filled(rect, 7, fill);
     painter.rect_stroke(rect, 7, Stroke::new(if response.has_focus() { 2.0 } else { 1.0 },
         if response.has_focus() { Color32::WHITE } else { border }), StrokeKind::Inside);
@@ -251,7 +252,7 @@ pub fn ribbon_command_button(
         [pos2(rect.left() + 7.0, rect.top() + 1.5), pos2(rect.right() - 7.0, rect.top() + 1.5)],
         Stroke::new(1.0, border.gamma_multiply(0.78)),
     );
-    paint_icon(&painter, pos2(rect.center().x, rect.top() + 22.0), icon, icon_color);
+    paint_icon(&painter, pos2(rect.center().x, rect.top() + 17.0), icon, icon_color);
     let mut label_job = egui::text::LayoutJob::simple(
         label.to_owned(),
         font(10.8, selected),
@@ -262,7 +263,7 @@ pub fn ribbon_command_button(
     label_job.wrap.break_anywhere = true;
     let label_galley = painter.layout_job(label_job);
     let label_x = rect.center().x - label_galley.size().x * 0.5;
-    painter.galley(pos2(label_x, rect.top() + 39.0), label_galley, text_color);
+    painter.galley(pos2(label_x, rect.top() + 31.0), label_galley, text_color);
     response.on_hover_text(label)
 }
 
@@ -551,6 +552,15 @@ pub fn paint_icon(p: &Painter, center: Pos2, icon: Icon, color: Color32) {
         Icon::Rectangle => box_at(-8.0, -6.0, 16.0, 12.0),
         Icon::Ellipse => { p.add(egui::Shape::ellipse_stroke(center, vec2(8.0, 5.0), s)); }
         Icon::Polyline => { path(&[(-8.0,6.0),(-3.0,-5.0),(2.0,2.0),(8.0,-7.0)]); for (x,y) in [(-8.0,6.0),(-3.0,-5.0),(2.0,2.0),(8.0,-7.0)] { p.circle_filled(pt(x,y), 2.0, color); } }
+        Icon::Spline => {
+            p.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                [pt(-9.0, 7.0), pt(-6.0, -12.0), pt(6.0, 12.0), pt(9.0, -7.0)],
+                false, Color32::TRANSPARENT, Stroke::new(1.8, color),
+            ));
+            for point in [pt(-9.0, 7.0), center, pt(9.0, -7.0)] {
+                p.circle_filled(point, 2.0, color);
+            }
+        }
         Icon::Parallel => { line((-9.0,4.0),(4.0,-9.0)); line((-6.0,7.0),(7.0,-6.0)); line((-3.0,10.0),(10.0,-3.0)); }
         Icon::Grid => { box_at(-8.0,-8.0,16.0,16.0); line((-3.0,-8.0),(-3.0,8.0)); line((3.0,-8.0),(3.0,8.0)); line((-8.0,-3.0),(8.0,-3.0)); line((-8.0,3.0),(8.0,3.0)); }
         Icon::Crosshair => { p.circle_stroke(center, 6.0, s); line((-10.0,0.0),(10.0,0.0)); line((0.0,-10.0),(0.0,10.0)); }
@@ -568,6 +578,10 @@ pub fn paint_icon(p: &Painter, center: Pos2, icon: Icon, color: Color32) {
         Icon::Help => { p.circle_stroke(center, 9.0, s); path(&[(-3.0,-3.0),(-2.0,-5.0),(1.0,-5.0),(3.0,-3.0),(3.0,-1.0),(0.0,1.0),(0.0,3.0)]); p.circle_filled(pt(0.0,6.0),1.0,color); }
         Icon::Comment => path(&[(-9.0,-7.0),(9.0,-7.0),(9.0,5.0),(1.0,5.0),(-4.0,9.0),(-4.0,5.0),(-9.0,5.0),(-9.0,-7.0)]),
         Icon::Play => { p.add(egui::Shape::convex_polygon(vec![pt(-5.0,-8.0),pt(7.0,0.0),pt(-5.0,8.0)], color, Stroke::NONE)); }
+        Icon::Pause => {
+            p.rect_filled(Rect::from_min_max(pt(-6.0, -8.0), pt(-2.0, 8.0)), 1.0, color);
+            p.rect_filled(Rect::from_min_max(pt(2.0, -8.0), pt(6.0, 8.0)), 1.0, color);
+        }
         Icon::Video => { box_at(-9.0,-6.0,12.0,12.0); path(&[(3.0,-3.5),(9.0,-7.0),(9.0,7.0),(3.0,3.5)]); }
         Icon::Clock => { p.circle_stroke(center, 8.0, s); line((0.0,-5.0),(0.0,0.0)); line((0.0,0.0),(4.0,2.0)); }
         Icon::Save => { box_at(-8.0,-8.0,16.0,16.0); box_at(-4.0,-8.0,8.0,5.0); box_at(-5.0,2.0,10.0,6.0); }

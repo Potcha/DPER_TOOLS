@@ -2,6 +2,66 @@
 use super::*;
 
 #[test]
+fn dragging_an_annotation_badge_keeps_its_anchor_and_saves_only_on_release() {
+    let mut f = EditingFixture::new();
+    let anchor = Point { x: 50.0, y: 50.0 };
+    let annotation: Annotation = serde_json::from_value(serde_json::json!({
+        "id": "a1", "text": "Repère", "target": { "Point": { "point": anchor } }
+    })).unwrap();
+    assert_eq!(annotation.badge_position_native_px, None);
+    f.app.annotations.push(annotation);
+    f.app.session_saved = true;
+
+    f.frame(|app, painter, rect| {
+        let original = app.annotation_visuals(painter, rect, 100.0, 100.0).remove(0);
+        let initial_center = original.badge.unwrap().center();
+        let grab = initial_center + Vec2::new(5.0, -3.0);
+        let delta = Vec2::new(80.0, -40.0);
+        let revision = app.document_revision;
+        app.begin_selection_gesture(grab, rect, 100.0, 100.0, painter, false, false);
+        app.update_selection_gesture(grab + delta, rect, 100.0, 100.0);
+        let preview = app.annotation_visuals(painter, rect, 100.0, 100.0).remove(0);
+        assert_eq!(preview.target, original.target);
+        assert!(preview.badge.unwrap().center().distance(initial_center + delta) < 0.01);
+        assert_eq!(app.annotations[0].badge_position_native_px, None);
+        assert!(app.session_saved);
+
+        app.escape_active_mode();
+        app.finish_selection_gesture();
+        assert_eq!(app.document_revision, revision);
+        app.begin_selection_gesture(grab, rect, 100.0, 100.0, painter, false, false);
+        app.update_selection_gesture(grab + delta, rect, 100.0, 100.0);
+        app.finish_selection_gesture();
+        assert_eq!(app.document_revision, revision + 1);
+        assert!(!app.session_saved);
+
+        let restored: Annotation = serde_json::from_value(serde_json::to_value(&app.annotations[0]).unwrap()).unwrap();
+        assert_eq!(app.annotation_target_anchor(&restored), Some(anchor));
+        let position = restored.badge_position_native_px.unwrap();
+        let zoomed = Rect::from_center_size(rect.center(), rect.size() * 2.0);
+        let badge = app.annotation_visuals(painter, zoomed, 100.0, 100.0).remove(0).badge.unwrap();
+        assert!(badge.center().distance(DperMeasureApp::point_to_screen(position, zoomed, 100.0, 100.0)) < 0.01);
+    });
+}
+
+#[test]
+fn line_alignment_preserves_midpoint_and_undo() {
+    let mut f = EditingFixture::new();
+    f.add(1, Tool::Distance, &[[12.0, 20.0], [60.0, 44.0]], false);
+    f.app.set_measurement_selection(Some(1));
+    let original = f.app.measurements[0].points.clone();
+    f.app.align_selected_line(true);
+    assert_eq!(f.app.measurements[0].points, [Point { x: 12.0, y: 32.0 }, Point { x: 60.0, y: 32.0 }]);
+    assert!(f.app.undo_measurement_action());
+    assert_eq!(f.app.measurements[0].points, original);
+    f.app.align_selected_line(false);
+    assert_eq!(f.app.measurements[0].points, [Point { x: 36.0, y: 20.0 }, Point { x: 36.0, y: 44.0 }]);
+    f.app.align_selected_line(true);
+    assert_eq!(f.app.measurements[0].points[0].x, 36.0);
+    assert!(f.app.message.contains("n’a pas de longueur"));
+}
+
+#[test]
 fn dpm30_construction_center_translates_rectangle_and_diagonals_are_selectable() {
     let mut f = EditingFixture::new();
     f.add(1, Tool::Rectangle, &[[20.0, 20.0], [60.0, 60.0]], true);
@@ -510,6 +570,7 @@ fn llt_man_002_01_manual_tools_preserve_source_values_across_zoom_and_undo() {
     let cases: &[(V, &[[f64; 2]], &str)] = &[
         (V::Line, &[[20., 20.], [50., 20.]], "3.000 mm"),
         (V::Standard(Tool::Polyline), &[[20., 20.], [50., 20.], [50., 60.]], "7.000 mm"),
+        (V::Standard(Tool::Spline), &[[20., 20.], [30., 20.], [70., 20.]], "5.000 mm"),
         (V::Standard(Tool::Angle), &[[40., 20.], [20., 20.], [20., 40.]], "90.00°"),
         (V::CircleCenter, &[[40., 40.], [60., 40.]], "Ø 4.000 mm"),
         (V::Standard(Tool::CircleFit), &[[60., 40.], [40., 60.], [20., 40.], [40., 20.]], "Ø 4.000 mm"),
