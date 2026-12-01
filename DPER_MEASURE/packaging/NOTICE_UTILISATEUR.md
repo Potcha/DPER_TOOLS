@@ -23,6 +23,20 @@ exploitable avec Poppler. Sans FFmpeg, l’enregistrement MP4 est indisponible
 et le time-lapse conserve ses trames PNG. L’ouverture et la sauvegarde
 d’images ainsi que l’export des rapports restent accessibles.
 
+## Caméras USB
+
+- **Panasonic Lumix S5 II** — Placer `Lmxptpif.dll` du SDK Panasonic à côté de
+  `dper_measure.exe` ou définir `DPER_MEASURE_LUMIX_SDK` avec son chemin complet.
+  Sélectionner **PC (Tether)** sur le boîtier et fermer LUMIX Tether avant de
+  démarrer le flux. **Capture → Photo Lumix…** transfère le JPEG original du
+  boîtier. La résolution du Live View dépend du profil accepté par le SDK.
+- **Smartphone Android** — Utiliser Android 12 ou plus récent, ADB et FFmpeg
+  dans `PATH`, ainsi que `scrcpy-server-v4.0` à côté de l’exécutable ou indiqué
+  par `DPER_MEASURE_SCRCPY_SERVER`. Autoriser le débogage USB sur le téléphone.
+  Dans **Caméra → Smartphone**, actualiser les sources, puis choisir
+  **Smartphone Android (USB)**. Le flux demande la 4K à 30 i/s et essaie le
+  Full HD si la 4K ne démarre pas.
+
 Après installation, lancer DPER_Measure depuis le menu Démarrer. Utiliser le
 parcours guidé et la mire de démonstration pour découvrir les fonctions.
 Cette mire est fictive et ne remplace pas un étalon physique.
