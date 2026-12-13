@@ -342,17 +342,19 @@ pub fn assess_image_quality_with_correction(
         return Err("Taille du buffer RGB incompatible avec les dimensions");
     }
 
+    // Build the gamma/contrast mapping once for the 256 possible channel values.
+    let lut = display_correction_lut(correction);
     let mut dark_pixels = 0usize;
     let mut bright_pixels = 0usize;
     let mut clipped_pixels = 0usize;
     let mut luminance_sum = 0.0;
     for pixel in rgb.chunks_exact(3) {
-        let value = luminance(pixel, correction);
+        let value = luminance(pixel, &lut);
         luminance_sum += value;
         if value <= 20.0 { dark_pixels += 1; }
         if value >= 235.0 { bright_pixels += 1; }
         if (0..3).any(|channel_index| {
-            let channel = corrected_channel(pixel[channel_index], correction);
+            let channel = lut[pixel[channel_index] as usize];
             channel <= 1 || channel >= 254
         }) {
             clipped_pixels += 1;
@@ -360,7 +362,7 @@ pub fn assess_image_quality_with_correction(
     }
     let mean_luminance = luminance_sum / pixel_count as f64;
     let variance_sum = rgb.chunks_exact(3).map(|pixel| {
-        (luminance(pixel, correction) - mean_luminance).powi(2)
+        (luminance(pixel, &lut) - mean_luminance).powi(2)
     }).sum::<f64>();
     let contrast_std_dev = (variance_sum / pixel_count as f64).sqrt();
 
@@ -373,21 +375,21 @@ pub fn assess_image_quality_with_correction(
     for y in 1..image_height - 1 {
         for x in 1..image_width - 1 {
             let index = y * image_width + x;
-            let center = luminance_at(rgb, index, correction);
-            let top = luminance_at(rgb, index - image_width, correction);
-            let bottom = luminance_at(rgb, index + image_width, correction);
-            let left = luminance_at(rgb, index - 1, correction);
-            let right = luminance_at(rgb, index + 1, correction);
+            let center = luminance_at(rgb, index, &lut);
+            let top = luminance_at(rgb, index - image_width, &lut);
+            let bottom = luminance_at(rgb, index + image_width, &lut);
+            let left = luminance_at(rgb, index - 1, &lut);
+            let right = luminance_at(rgb, index + 1, &lut);
             let laplacian = top + bottom + left + right - 4.0 * center;
             laplacian_count += 1;
             let delta = laplacian - laplacian_mean;
             laplacian_mean += delta / laplacian_count as f64;
             laplacian_m2 += delta * (laplacian - laplacian_mean);
 
-            let top_left = luminance_at(rgb, index - image_width - 1, correction);
-            let top_right = luminance_at(rgb, index - image_width + 1, correction);
-            let bottom_left = luminance_at(rgb, index + image_width - 1, correction);
-            let bottom_right = luminance_at(rgb, index + image_width + 1, correction);
+            let top_left = luminance_at(rgb, index - image_width - 1, &lut);
+            let top_right = luminance_at(rgb, index - image_width + 1, &lut);
+            let bottom_left = luminance_at(rgb, index + image_width - 1, &lut);
+            let bottom_right = luminance_at(rgb, index + image_width + 1, &lut);
             let gradient_x = -top_left + top_right - 2.0 * left + 2.0 * right
                 - bottom_left + bottom_right;
             let gradient_y = -top_left - 2.0 * top - top_right
@@ -440,15 +442,15 @@ pub fn assess_image_quality_with_correction(
     })
 }
 
-fn luminance(pixel: &[u8], correction: DisplayCorrection) -> f64 {
-    0.2126 * corrected_channel(pixel[0], correction) as f64
-        + 0.7152 * corrected_channel(pixel[1], correction) as f64
-        + 0.0722 * corrected_channel(pixel[2], correction) as f64
+fn luminance(pixel: &[u8], lut: &[u8; 256]) -> f64 {
+    0.2126 * lut[pixel[0] as usize] as f64
+        + 0.7152 * lut[pixel[1] as usize] as f64
+        + 0.0722 * lut[pixel[2] as usize] as f64
 }
 
-fn luminance_at(rgb: &[u8], pixel_index: usize, correction: DisplayCorrection) -> f64 {
+fn luminance_at(rgb: &[u8], pixel_index: usize, lut: &[u8; 256]) -> f64 {
     let offset = pixel_index * 3;
-    luminance(&rgb[offset..offset + 3], correction)
+    luminance(&rgb[offset..offset + 3], lut)
 }
 
 /// Réglages d'affichage. La fonction ci-dessous renvoie toujours un buffer
@@ -473,9 +475,8 @@ pub fn corrected_display_rgb(
     correction: DisplayCorrection,
 ) -> Result<Vec<u8>, &'static str> {
     validate_display_correction(correction)?;
-    let mut corrected = Vec::with_capacity(source_rgb.len());
-    corrected.extend(source_rgb.iter().map(|channel| corrected_channel(*channel, correction)));
-    Ok(corrected)
+    let lut = display_correction_lut(correction);
+    Ok(source_rgb.iter().map(|&channel| lut[channel as usize]).collect())
 }
 
 fn validate_display_correction(correction: DisplayCorrection) -> Result<(), &'static str> {
@@ -491,6 +492,10 @@ fn validate_display_correction(correction: DisplayCorrection) -> Result<(), &'st
     Ok(())
 }
 
+pub(crate) fn display_correction_lut(correction: DisplayCorrection) -> [u8; 256] {
+    std::array::from_fn(|channel| corrected_channel(channel as u8, correction))
+}
+
 fn corrected_channel(channel: u8, correction: DisplayCorrection) -> u8 {
     let linear_adjusted = ((channel as f32 - 127.5) * correction.contrast
         + 127.5 + correction.brightness).clamp(0.0, 255.0) / 255.0;
@@ -500,6 +505,22 @@ fn corrected_channel(channel: u8, correction: DisplayCorrection) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_correction_lut_matches_scalar_formula_for_every_channel() {
+        let source: Vec<u8> = (0..=255).collect();
+        for brightness in [-100.0, -17.5, 0.0, 29.0, 100.0] {
+            for contrast in [0.0, 0.7, 1.0, 2.3, 4.0] {
+                for gamma in [0.2, 0.8, 1.0, 1.6, 5.0] {
+                    let correction = DisplayCorrection { brightness, contrast, gamma };
+                    let expected: Vec<u8> = source.iter()
+                        .map(|&channel| corrected_channel(channel, correction)).collect();
+                    assert_eq!(corrected_display_rgb(&source, correction).unwrap(), expected);
+                }
+            }
+        }
+        assert_eq!(corrected_display_rgb(&source, DisplayCorrection::default()).unwrap(), source);
+    }
 
     #[test]
     fn uniform_image_fails_contrast_and_edge_quality_gates() {
