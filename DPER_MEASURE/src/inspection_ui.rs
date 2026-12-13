@@ -245,6 +245,10 @@ impl DperMeasureApp {
         for assignment in &mut state.occurrence_assignments {
             assignment.selected_in_session = self.validate_occurrence_assignment(assignment).is_ok();
         }
+        // Skip cloning and hashing the capture when there are no observations to assess.
+        if state.records.is_empty() {
+            return state;
+        }
         let current_catalogs = if self.current_drawing_source().is_ok() {
             self.drawing_geometry_cache.as_slice()
         } else { &[] };
